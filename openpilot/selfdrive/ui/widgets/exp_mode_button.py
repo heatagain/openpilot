@@ -1,6 +1,10 @@
 import pyray as rl
 from openpilot.common.params import Params
-from openpilot.selfdrive.controls.lib.stock_e2e import STOCK_E2E_LONGITUDINAL_PARAM
+from openpilot.selfdrive.controls.lib.stock_e2e import (
+  STOCK_E2E_LONGITUDINAL_PARAM,
+  has_stock_e2e_longitudinal_support,
+)
+from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets import Widget
@@ -15,16 +19,19 @@ class ExperimentalModeButton(Widget):
     self.button_height = 125
 
     self.params = Params()
-    self.stock_e2e_mode = self.params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM)
-    self.experimental_mode = self.stock_e2e_mode or self.params.get_bool("ExperimentalMode")
+    self._refresh_mode()
 
     self.chill_pixmap = gui_app.texture("icons/couch.png", self.img_width, self.img_width)
     self.experimental_pixmap = gui_app.texture("icons/experimental_grey.png", self.img_width, self.img_width)
 
+  def _refresh_mode(self):
+    has_long = has_stock_e2e_longitudinal_support(ui_state.CP, ui_state.has_longitudinal_control)
+    self.stock_e2e_mode = self.params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and has_long
+    self.experimental_mode = self.stock_e2e_mode or self.params.get_bool("ExperimentalMode")
+
   def show_event(self):
     super().show_event()
-    self.stock_e2e_mode = self.params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM)
-    self.experimental_mode = self.stock_e2e_mode or self.params.get_bool("ExperimentalMode")
+    self._refresh_mode()
 
   def _get_gradient_colors(self):
     alpha = 0xCC if self.is_pressed else 0xFF

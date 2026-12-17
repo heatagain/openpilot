@@ -626,6 +626,7 @@ class VCruiseCarrot:
                  self.carrot_cmd_index_last == self.carrot_cmd_index)
       voice_speed = self.assistant_speed.read(allowed=allowed, current=v_cruise_kph, minimum=minimum, maximum=self._cruise_speed_max,
                                              gap_state=lambda: (self.params.get_int('LongitudinalPersonality') + 1,
+                                               STOCK_E2E_PERSONALITY_MAX if getattr(self, "stock_e2e_longitudinal", False) else
                                                cruise_gap_levels(self.params.get_int('CruiseGapLevels'), self.params.get_int('LongitudinalPersonalityMax'))))
       return voice_speed
     except (OSError, ValueError, TypeError):
@@ -752,10 +753,7 @@ class VCruiseCarrot:
       elif button_type == ButtonType.gapAdjustCruise:
         if getattr(self, "stock_e2e_longitudinal", False):
           longitudinalPersonalityMax = STOCK_E2E_PERSONALITY_MAX
-          gap_levels = min(
-            cruise_gap_levels(self.params.get_int("CruiseGapLevels"), longitudinalPersonalityMax),
-            STOCK_E2E_PERSONALITY_MAX,
-          )
+          gap_levels = STOCK_E2E_PERSONALITY_MAX
         else:
           longitudinalPersonalityMax = supported_gap_levels(self.params.get_int("LongitudinalPersonalityMax"))
           gap_levels = cruise_gap_levels(self.params.get_int("CruiseGapLevels"), longitudinalPersonalityMax)
@@ -1011,7 +1009,7 @@ class VCruiseCarrot:
         v_cruise_kph = self.v_ego_kph_set
         self._cruise_control(1, -1 if self.aTarget > 0.0 else 0, "Cruise on (speed)")
       elif abs(CS.steeringAngleDeg) < 20:
-        if self.xState in [3, 5]:
+        if not getattr(self, "stock_e2e_longitudinal", False) and self.xState in [3, 5]:
           if self.xState == 3:  # 감속중
             v_cruise_kph = self.v_ego_kph_set
           self._cruise_control(1, 0, "Cruise on (traffic sign)")

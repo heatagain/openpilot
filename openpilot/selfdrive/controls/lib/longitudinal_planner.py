@@ -22,6 +22,8 @@ from openpilot.selfdrive.controls.lib.drive_helpers import (
   should_stop,
 )
 from openpilot.selfdrive.controls.lib.stock_e2e import (
+  STOCK_ACCEL_MAX,
+  STOCK_ACCEL_MIN,
   is_stock_e2e_longitudinal,
   normalize_stock_e2e_personality,
 )
@@ -64,7 +66,7 @@ STOCK_A_FORCE_DECEL_MIN = -1.2
 
 def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=STOCK_A_CRUISE_MIN):
   """오픈파일럿 1.0 순정 단순 크루즈 가속도 후보를 계산한다."""
-  target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX)
+  target_accel = np.clip(v_cruise - v_ego, a_min, STOCK_ACCEL_MAX)
   j_cruise = np.interp(v_ego, STOCK_J_CRUISE_BP, STOCK_J_CRUISE_VALS)
   target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
   return target_accel
@@ -244,7 +246,7 @@ class LongitudinalPlanner:
 
     if reset_state:
       self.v_desired_filter.x = v_ego
-      self.output_a_target = float(np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX))
+      self.output_a_target = float(np.clip(sm['carState'].aEgo, STOCK_ACCEL_MIN, STOCK_ACCEL_MAX))
       self.a_cruise = self.output_a_target
       self.mpc.prev_a = np.full(N + 1, self.output_a_target)
       self.accel_boost.reset()
@@ -301,7 +303,7 @@ class LongitudinalPlanner:
 
     output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
     self.output_should_stop = any(stop for _, _, stop in candidates)
-    self.output_a_target = float(np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX))
+    self.output_a_target = float(np.clip(output_a_target, STOCK_ACCEL_MIN, STOCK_ACCEL_MAX))
 
     # 소프트홀드 중에는 E2E가 출발 신호를 내더라도 정지 상태를 안전하게 유지한다.
     if soft_hold_active:

@@ -1,7 +1,7 @@
 from openpilot.cereal import log
 from openpilot.common.params import Params, UnknownKeyName
 from openpilot.system.ui.widgets import Widget
-from openpilot.system.ui.widgets.list_view import multiple_button_item, toggle_item
+from openpilot.system.ui.widgets.list_view import RIGHT_ITEM_PADDING, multiple_button_item, toggle_item
 from openpilot.system.ui.widgets.scroller_tici import Scroller
 from openpilot.system.ui.widgets.confirm_dialog import ConfirmDialog
 from openpilot.system.ui.lib.application import gui_app
@@ -11,6 +11,8 @@ from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.selfdrive.controls.lib.stock_e2e import (
   STOCK_E2E_LONGITUDINAL_PARAM,
   STOCK_E2E_PERSONALITY_MAX,
+  can_toggle_stock_e2e_longitudinal,
+  has_stock_e2e_longitudinal_support,
   normalize_stock_e2e_personality_int,
 )
 
@@ -108,10 +110,17 @@ class TogglesLayout(Widget):
       ),
     }
 
+    self._personality_buttons_4 = [
+      lambda: tr("Aggressive"),
+      lambda: tr("Standard"),
+      lambda: tr("Relaxed"),
+      lambda: tr("moreRelaxed"),
+    ]
+    self._personality_buttons_3 = self._personality_buttons_4[:STOCK_E2E_PERSONALITY_MAX]
     self._long_personality_setting = multiple_button_item(
       lambda: tr("Driving Personality"),
       lambda: tr(DESCRIPTIONS["LongitudinalPersonality"]),
-      buttons=[lambda: tr("Aggressive"), lambda: tr("Standard"), lambda: tr("Relaxed"), lambda: tr("moreRelaxed")],
+      buttons=self._personality_buttons_4,
       button_width=255,
       callback=self._set_longitudinal_personality,
       selected_index=self._params.get("LongitudinalPersonality", return_default=True),
@@ -156,12 +165,30 @@ class TogglesLayout(Widget):
 
     ui_state.add_engaged_transition_callback(self._update_toggles)
 
+  def _is_stock_e2e_ui_active(self) -> bool:
+    has_long = has_stock_e2e_longitudinal_support(ui_state.CP, ui_state.has_longitudinal_control)
+    return bool(self._params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and has_long)
+
+  def _sync_personality_ui(self, stock_e2e_on: bool):
+    action = self._long_personality_setting.action_item
+    buttons = self._personality_buttons_3 if stock_e2e_on else self._personality_buttons_4
+    action.buttons = buttons
+    action.width = len(buttons) * action.button_width + (len(buttons) - 1) * RIGHT_ITEM_PADDING
+    current = self._params.get("LongitudinalPersonality", return_default=True)
+    idx = normalize_stock_e2e_personality_int(current) if stock_e2e_on else int(current or 0)
+    idx = max(0, min(idx, len(buttons) - 1))
+    action.set_selected_button(idx)
+
   def _update_state(self):
     if ui_state.sm.updated["selfdriveState"]:
       personality = PERSONALITY_TO_INT[ui_state.sm["selfdriveState"].personality]
+      if self._is_stock_e2e_ui_active():
+        personality = normalize_stock_e2e_personality_int(personality)
       if personality != ui_state.personality and ui_state.started:
         self._long_personality_setting.action_item.set_selected_button(personality)
       ui_state.personality = personality
+    if STOCK_E2E_LONGITUDINAL_PARAM not in self._locked_toggles:
+      self._toggles[STOCK_E2E_LONGITUDINAL_PARAM].action_item.set_enabled(can_toggle_stock_e2e_longitudinal(ui_state))
 
   def show_event(self):
     super().show_event()
@@ -184,9 +211,10 @@ class TogglesLayout(Widget):
     )
 
     if ui_state.CP is not None:
-      stock_e2e_on = self._params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and ui_state.has_longitudinal_control
-      if ui_state.has_longitudinal_control:
-        self._toggles[STOCK_E2E_LONGITUDINAL_PARAM].action_item.set_enabled(not ui_state.engaged)
+      has_long = has_stock_e2e_longitudinal_support(ui_state.CP, ui_state.has_longitudinal_control)
+      stock_e2e_on = self._params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and has_long
+      if has_long:
+        self._toggles[STOCK_E2E_LONGITUDINAL_PARAM].action_item.set_enabled(can_toggle_stock_e2e_longitudinal(ui_state))
         self._toggles["ExperimentalMode"].action_item.set_enabled(not stock_e2e_on)
         if stock_e2e_on:
           self._toggles["ExperimentalMode"].set_description(
@@ -215,8 +243,10 @@ class TogglesLayout(Widget):
 
         self._toggles["ExperimentalMode"].set_description("<b>" + long_desc + "</b><br><br>" + e2e_description)
     else:
+      stock_e2e_on = self._params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM)
       self._toggles["ExperimentalMode"].set_description(e2e_description)
 
+    self._sync_personality_ui(stock_e2e_on)
     self._update_experimental_mode_icon()
 
     # TODO: make a param control list item so we don't need to manage internal state as much here
@@ -227,8 +257,8 @@ class TogglesLayout(Widget):
     # these toggles need restart, block while engaged
     for toggle_def in self._toggle_defs:
       if self._toggle_defs[toggle_def][3] and toggle_def not in self._locked_toggles:
-        if toggle_def == STOCK_E2E_LONGITUDINAL_PARAM and ui_state.CP is not None and not ui_state.has_longitudinal_control:
-          self._toggles[toggle_def].action_item.set_enabled(False)
+        if toggle_def == STOCK_E2E_LONGITUDINAL_PARAM:
+          self._toggles[toggle_def].action_item.set_enabled(can_toggle_stock_e2e_longitudinal(ui_state))
         else:
           self._toggles[toggle_def].action_item.set_enabled(not ui_state.engaged)
 
@@ -262,6 +292,11 @@ class TogglesLayout(Widget):
   def _toggle_callback(self, state: bool, param: str):
     if param == "ExperimentalMode":
       self._handle_experimental_mode_toggle(state)
+      return
+
+    if param == STOCK_E2E_LONGITUDINAL_PARAM and not can_toggle_stock_e2e_longitudinal(ui_state):
+      self._toggles[param].action_item.set_state(self._params.get_bool(param))
+      self._update_toggles()
       return
 
     self._params.put_bool(param, state)

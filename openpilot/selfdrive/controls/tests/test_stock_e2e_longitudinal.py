@@ -120,8 +120,12 @@ from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost, get_accel_b
 from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed, MAX_ACCEL_OFFSET, MAX_OFFSET_JERK
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan_stock, should_stop
 from openpilot.selfdrive.controls.lib.stock_e2e import (
+  STOCK_ACCEL_MAX,
+  STOCK_ACCEL_MIN,
   STOCK_E2E_LONGITUDINAL_PARAM,
   STOCK_E2E_PERSONALITY_MAX,
+  can_toggle_stock_e2e_longitudinal,
+  has_stock_e2e_longitudinal_support,
   is_stock_e2e_longitudinal,
   normalize_stock_e2e_personality,
   normalize_stock_e2e_personality_int,
@@ -141,9 +145,13 @@ class FakeAcadosSolver:
     self.yref = {}
     self.p = {}
     self.x = {}
+    self.options = {}
     self.lbx = None
     self.ubx = None
     self.solved = 0
+
+  def options_set(self, field, value):
+    self.options[field] = value
 
   def cost_set(self, i, field, value):
     if field == "W":
@@ -334,22 +342,46 @@ def test_long_mpc_stock_e2e_lead_fusion_and_fallback(monkeypatch):
   xv_radar, _ = mpc.process_lead_stock(None, radar_lead)
   assert xv_fused[-1, 0] < xv_radar[-1, 0]
 
-  # update_stock_e2e가 PARAM_DIM=8 솔버에 순정 상수(0.75, 2.5, 6.0)를 정확히 전달
+  # update_stock_e2e가 PARAM_DIM=8 솔버에 순정 상수(-3.5, 2.0, 0.75, 2.5, 6.0)를 정확히 전달
   lead_empty = SimpleNamespace(status=False, dRel=0.0, vLead=0.0, aLeadK=0.0, aLeadTau=1.5, modelProb=0.0)
   radar_state = SimpleNamespace(leadOne=radar_lead, leadTwo=lead_empty)
-  model_v2 = SimpleNamespace(leadsV3=[model_lead_braking, SimpleNamespace(a=[0.0] * len(ModelConstants.LEAD_T_IDXS))])
+  model_v2 = SimpleNamespace(leadsV3=[model_lead_braking, SimpleNamespace(a=[-5.0] * len(ModelConstants.LEAD_T_IDXS))])
   mpc.update_stock_e2e(model_v2, radar_state, personality=log.LongitudinalPersonality.moreRelaxed)
+  assert mpc.params[0, 0] == pytest.approx(STOCK_ACCEL_MIN)
+  assert mpc.params[0, 1] == pytest.approx(STOCK_ACCEL_MAX)
   assert mpc.params[0, 4] == pytest.approx(1.45)  # moreRelaxed -> relaxed 1.45
   assert mpc.params[0, 5] == pytest.approx(0.75)
   assert mpc.params[0, 6] == pytest.approx(2.5)
   assert mpc.params[0, 7] == pytest.approx(6.0)
   assert mpc.source == "lead0"
+  assert mpc.solver.options.get("qp_iter_max") == lmpc_mod.STOCK_QP_SOLVER_ITER_MAX
+
+  # OFF 모드(acc)로 전환하면 qp_iter_max=10으로 복귀하고 컴파일 기본값도 10 유지
+  mpc.mode = "acc"
+  mpc.set_weights(prev_accel_constraint=True)
+  assert mpc.solver.options.get("qp_iter_max") == lmpc_mod.CARROT_QP_SOLVER_ITER_MAX
+  assert lmpc_mod.CARROT_QP_SOLVER_ITER_MAX == 10
+
+  # leadTwo는 당근 보쉬 cut-in 후보이므로 leadsV3[1].a와 융합하지 않고 레이더 궤적만 사용
+  mpc.set_weights_stock_e2e(prev_accel_constraint=True)
+  radar_lead2_steady = SimpleNamespace(status=True, dRel=50.0, vLead=20.0, aLeadK=0.0, aLeadTau=1.5, modelProb=0.95)
+  radar_state_lead2 = SimpleNamespace(leadOne=lead_empty, leadTwo=radar_lead2_steady)
+  model_v2_fake_lead2_brake = SimpleNamespace(leadsV3=[
+    SimpleNamespace(a=[0.0] * len(ModelConstants.LEAD_T_IDXS)),
+    SimpleNamespace(a=[-6.0] * len(ModelConstants.LEAD_T_IDXS)),
+  ])
+  mpc.update_stock_e2e(model_v2_fake_lead2_brake, radar_state_lead2)
+  obs_from_lead2 = mpc.params[-1, 2]
+  xv_radar_only, _ = mpc.process_lead_stock(None, radar_lead2_steady)
+  expected_obs = xv_radar_only[-1, 0] + lmpc_mod.get_stopped_equivalence_factor_stock(xv_radar_only[-1, 1])
+  assert obs_from_lead2 == pytest.approx(expected_obs)
 
   # 솔버 오류(solution_status != 0)로 reset()이 호출돼도 stock_e2e 모드에서 NotImplementedError 없이 복구
   monkeypatch.setattr(mpc.solver, "solve", lambda: 4)
   mpc.update_stock_e2e(model_v2, radar_state, personality=log.LongitudinalPersonality.standard)
   assert mpc.mode == "stock_e2e"
   assert mpc.solution_status == 0
+  assert mpc.solver.options.get("qp_iter_max") == lmpc_mod.STOCK_QP_SOLVER_ITER_MAX
 
 
 # ---------------------------------------------------------------------------
@@ -439,6 +471,12 @@ def test_longitudinal_planner_stock_e2e_b_option_and_softhold(monkeypatch):
   assert planner.output_should_stop is True
   assert planner.output_a_target <= 0.0
   assert carrot.xState == XState.e2eStopped
+
+  # 4) 순정 1.0 가속 상한(STOCK_ACCEL_MAX=2.0) 준수: aggressive+AccelBoost라도 2.0 초과 금지
+  sm_boost = make_sm(v_ego=10.0, v_cruise=120.0, navi_speed=250.0, e2e_a=2.3, e2e_stop=False, mpc_a=2.5, soft_hold=0)
+  sm_boost["selfdriveState"].personality = log.LongitudinalPersonality.aggressive
+  planner.update(sm_boost, carrot)
+  assert planner.output_a_target <= STOCK_ACCEL_MAX + 1e-6
 
 
 # ---------------------------------------------------------------------------
@@ -764,3 +802,359 @@ def test_selfdrived_read_personality_param_clamps_only_in_stock_e2e():
   )
   assert SelfdriveD.read_personality_param(fake_on) == 2
   assert SelfdriveD.read_personality_param(fake_off) == 3
+
+
+# ---------------------------------------------------------------------------
+# 9. 교차 검수 지적사항 회귀 테스트 (상시조향 재시작 차단, 정차 0.3초 브레이크, Mici 저장 순서, 엘란트라 CP, 3단 갭)
+# ---------------------------------------------------------------------------
+
+def test_onroad_toggle_safety_guard_blocks_always_lateral_and_softhold():
+  cp_elantra = SimpleNamespace(openpilotLongitudinalControl=True, alphaLongitudinalAvailable=True)
+  cp_stock_acc = SimpleNamespace(openpilotLongitudinalControl=False, alphaLongitudinalAvailable=True)
+
+  def make_ui(*, started=True, engaged=False, lat_active=False, long_active=False,
+              standstill=True, v_ego=0.0, soft_hold=0, valid=True, cp=cp_elantra, has_long=False):
+    sm = {
+      "selfdriveState": SimpleNamespace(enabled=engaged),
+      "carControl": SimpleNamespace(latActive=lat_active, longActive=long_active),
+      "carState": SimpleNamespace(standstill=standstill, vEgo=v_ego, softHoldActive=soft_hold),
+    }
+    class _SM(dict):
+      pass
+    s = _SM(sm)
+    s.alive = {k: valid for k in sm}
+    s.valid = {k: valid for k in sm}
+    return SimpleNamespace(
+      CP=cp,
+      has_longitudinal_control=has_long,
+      started=started,
+      engaged=started and engaged,
+      sm=s,
+    )
+
+  # 엘란트라(EnableRadarTracks>0 -> opLong=True, AlphaLongitudinalEnabled=False)에서 오프로드 전환 허용
+  assert has_stock_e2e_longitudinal_support(cp_elantra, False) is True
+  assert can_toggle_stock_e2e_longitudinal(make_ui(started=False, cp=cp_elantra, has_long=False)) is True
+  # 순정 ACC 전용 차량은 오프로드에서도 차단
+  assert has_stock_e2e_longitudinal_support(cp_stock_acc, False) is False
+  assert can_toggle_stock_e2e_longitudinal(make_ui(started=False, cp=cp_stock_acc, has_long=False)) is False
+
+  # P0 재현: 롱컨 OFF + 상시 조향 ON + 54 km/h(15 m/s) 주행 중 차단
+  assert can_toggle_stock_e2e_longitudinal(make_ui(lat_active=True, standstill=False, v_ego=15.0)) is False
+  # 주행 중(조향 OFF라도 정차 아님) 차단
+  assert can_toggle_stock_e2e_longitudinal(make_ui(lat_active=False, standstill=False, v_ego=5.0)) is False
+  # 정차 중이라도 소프트홀드 작동 중이면 차단
+  assert can_toggle_stock_e2e_longitudinal(make_ui(standstill=True, v_ego=0.0, soft_hold=2)) is False
+  # 정차 중이라도 조향 활성 상태면 차단
+  assert can_toggle_stock_e2e_longitudinal(make_ui(lat_active=True, standstill=True, v_ego=0.0)) is False
+  # 텔레메트리 비정상이면 fail-closed 차단
+  assert can_toggle_stock_e2e_longitudinal(make_ui(valid=False)) is False
+  # 정차 + 조향/롱컨 OFF + 소프트홀드 OFF + 정상 수신 시에만 온로드 허용
+  assert can_toggle_stock_e2e_longitudinal(make_ui()) is True
+
+
+def test_stopped_brief_brake_release_does_not_auto_engage_cruise_in_stock_e2e(monkeypatch):
+  import openpilot.selfdrive.car.cruise as cruise_mod
+
+  for stock_on in (True, False):
+    fake_params = FakeParams({
+      STOCK_E2E_LONGITUDINAL_PARAM: stock_on,
+      "AutoCruiseControl": 1,
+      "AutoGasTokSpeed": 30,
+      "AutoEngage": 1,
+      "CruiseButtonMode": 2,
+      "CruiseSpeedUnit": 10,
+      "CruiseSpeedUnitBasic": 1,
+      "CruiseButtonLongDelay": 40,
+    })
+    monkeypatch.setattr(cruise_mod, "Params", lambda *a, **kw: fake_params)
+    cp = SimpleNamespace(brand="hyundai", pcmCruise=False, openpilotLongitudinalControl=True)
+    vc = cruise_mod.VCruiseCarrot(cp)
+    vc.autoCruiseControl = 1
+    vc.autoCruiseControl_cancel_timer = 0
+    vc.autoGasTokSpeed = 30
+    vc.disengage_on_accelerator = False
+    vc.applyModelSpeed = 0.0
+    vc.autoSpeedUptoRoadSpeedLimit = 0.0
+    vc.nRoadLimitSpeed = 60.0
+    vc._pause_auto_speed_up = False
+    vc.d_rel = 0.0
+    vc.xState = 5  # e2eStopped (정차 중 planner shouldStop=True로 전달된 상태)
+    vc.v_ego_kph_set = 0.0
+    calls = []
+    monkeypatch.setattr(vc, "_cruise_control", lambda *a, **kw: calls.append(a))
+
+    cc_off = SimpleNamespace(enabled=False)
+    cs_brake = SimpleNamespace(
+      gasPressed=False, gas=0.0, brakePressed=True, vEgo=0.0, vEgoCluster=0.0,
+      leftBlinker=False, rightBlinker=False, steeringAngleDeg=0.0,
+      gearShifter=cruise_mod.GearShifter.drive,
+      cruiseState=SimpleNamespace(available=True),
+    )
+    cs_release = SimpleNamespace(
+      gasPressed=False, gas=0.0, brakePressed=False, vEgo=0.0, vEgoCluster=0.0,
+      leftBlinker=False, rightBlinker=False, steeringAngleDeg=0.0,
+      gearShifter=cruise_mod.GearShifter.drive,
+      cruiseState=SimpleNamespace(available=True),
+    )
+    # 0.3초(30프레임 < 60프레임 소프트홀드 성립 전) 브레이크 밟았다 해제
+    for _ in range(30):
+      vc._prepare_brake_gas(cs_brake, cc_off)
+    assert vc._soft_hold_active == 0
+    vc._prepare_brake_gas(cs_release, cc_off)
+    assert vc._brake_pressed_count == -1
+    vc._update_cruise_state(cs_release, cc_off, 30.0)
+
+    if stock_on:
+      assert not any(c[0] == 1 for c in calls), f"StockE2E ON에서 선행차/소프트홀드 없이 자동 인게이지 발생: {calls}"
+    else:
+      assert any(c[0] == 1 and "traffic sign" in c[2] for c in calls)
+
+
+def test_cruise_gap_button_cycles_3_levels_even_if_cruise_gap_levels_is_2(monkeypatch):
+  import openpilot.selfdrive.car.cruise as cruise_mod
+
+  fake_params = FakeParams({
+    STOCK_E2E_LONGITUDINAL_PARAM: True,
+    "LongitudinalPersonality": 0,
+    "LongitudinalPersonalityMax": 3,
+    "CruiseGapLevels": 2,
+    "AutoEngage": 1,
+    "CruiseButtonMode": 2,
+    "CruiseSpeedUnit": 10,
+    "CruiseSpeedUnitBasic": 1,
+    "CruiseButtonLongDelay": 40,
+  })
+  monkeypatch.setattr(cruise_mod, "Params", lambda *a, **kw: fake_params)
+  cp = SimpleNamespace(brand="hyundai", pcmCruise=False, openpilotLongitudinalControl=True)
+  vc = cruise_mod.VCruiseCarrot(cp)
+  vc._paddle_mode = 0
+  vc.v_cruise_kph = 60.0
+  vc.v_cruise_cluster_kph = 60.0
+  vc.autoGasTokSpeed = 30
+  vc.disengage_on_accelerator = False
+  vc.v_ego_kph_set = 36.0
+  vc.d_rel = 0.0
+  vc.applyModelSpeed = 0.0
+  vc.autoSpeedUptoRoadSpeedLimit = 0.0
+  vc.autoCruiseControl = 0
+  vc.autoCruiseControl_cancel_timer = 0
+  vc.autoGasCancelSpeed = 0
+  vc.aTarget = 0.0
+  vc.xState = 4
+  vc.cruiseOnDist = 0.0
+  vc.button_cnt = 0
+  monkeypatch.setattr(vc, "_prepare_buttons", lambda _cs, vk, _rem: (vk, cruise_mod.ButtonType.gapAdjustCruise, False))
+  monkeypatch.setattr(vc, "_carrot_command", lambda vk, bt, lp: (vk, bt, lp))
+  monkeypatch.setattr(vc, "_update_cruise_state", lambda _cs, _cc, vk: vk)
+
+  cs = SimpleNamespace(
+    canValid=True,
+    vEgo=10.0, vEgoCluster=10.0, gasPressed=False, gas=0.0, brakePressed=False,
+    leftBlinker=False, rightBlinker=False, steeringAngleDeg=0.0,
+    pcmCruiseGap=0, buttonEvents=[],
+    gearShifter=cruise_mod.GearShifter.drive,
+    cruiseState=SimpleNamespace(available=True, speed=0.0, speedCluster=0.0, standstill=False),
+  )
+  cc = SimpleNamespace(enabled=True, longActive=True)
+  seen = []
+  for _ in range(4):
+    vc._update_cruise_buttons(cs, cc, 60.0)
+    seen.append(fake_params.get_int("LongitudinalPersonality"))
+  assert seen == [2, 1, 0, 2]
+
+
+def test_toggles_layout_blocks_mid_drive_always_lateral_and_syncs_3_vs_4_buttons():
+  """ui/layouts/settings/toggles.py 실제 _toggle_callback/_sync_personality_ui 검증."""
+  toggles_path = Path(__file__).parents[2] / "ui" / "layouts" / "settings" / "toggles.py"
+  tree = ast.parse(toggles_path.read_text(encoding="utf-8"))
+  cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TogglesLayout")
+  methods = {
+    n.name: n for n in cls.body
+    if isinstance(n, ast.FunctionDef) and n.name in ("_sync_personality_ui", "_toggle_callback")
+  }
+
+  params = FakeParams({STOCK_E2E_LONGITUDINAL_PARAM: True, "LongitudinalPersonality": 3})
+  sm_data = {
+    "selfdriveState": SimpleNamespace(enabled=False),
+    "carControl": SimpleNamespace(latActive=True, longActive=False),
+    "carState": SimpleNamespace(standstill=False, vEgo=15.0, softHoldActive=0),
+  }
+  class _SM(dict):
+    pass
+  sm = _SM(sm_data)
+  sm.alive = {k: True for k in sm_data}
+  sm.valid = {k: True for k in sm_data}
+  fake_ui = SimpleNamespace(
+    CP=SimpleNamespace(openpilotLongitudinalControl=True, alphaLongitudinalAvailable=True),
+    has_longitudinal_control=False,
+    started=True,
+    engaged=False,
+    sm=sm,
+  )
+
+  ns = {
+    "ui_state": fake_ui,
+    "RIGHT_ITEM_PADDING": 20,
+    "STOCK_E2E_LONGITUDINAL_PARAM": STOCK_E2E_LONGITUDINAL_PARAM,
+    "STOCK_E2E_PERSONALITY_MAX": STOCK_E2E_PERSONALITY_MAX,
+    "can_toggle_stock_e2e_longitudinal": can_toggle_stock_e2e_longitudinal,
+    "normalize_stock_e2e_personality_int": normalize_stock_e2e_personality_int,
+  }
+  exec(compile(ast.Module(body=list(methods.values()), type_ignores=[]), str(toggles_path), "exec"), ns)
+
+  class FakeAction:
+    def __init__(self, state=True):
+      self.state = state
+      self.buttons = ["a", "b", "c", "d"]
+      self.button_width = 255
+      self.width = 0
+      self.selected = 0
+    def set_state(self, s):
+      self.state = bool(s)
+    def set_selected_button(self, idx):
+      self.selected = idx
+
+  toggle_action = FakeAction(True)
+  pers_action = FakeAction()
+  updated = []
+  layout = SimpleNamespace(
+    _params=params,
+    _toggles={STOCK_E2E_LONGITUDINAL_PARAM: SimpleNamespace(action_item=toggle_action)},
+    _toggle_defs={STOCK_E2E_LONGITUDINAL_PARAM: ("t", "d", "i", True)},
+    _long_personality_setting=SimpleNamespace(action_item=pers_action),
+    _personality_buttons_4=["A", "S", "R", "MR"],
+    _personality_buttons_3=["A", "S", "R"],
+    _update_toggles=lambda: updated.append(True),
+  )
+
+  # 1) 상시조향 54 km/h 주행 중 토글 OFF 시도 -> 거부, 저장/재시작 요청 없음
+  ns["_toggle_callback"](layout, False, STOCK_E2E_LONGITUDINAL_PARAM)
+  assert params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) is True
+  assert params.get_bool("OnroadCycleRequested") is False
+  assert toggle_action.state is True
+
+  # 2) ON일 때 3버튼, OFF일 때 4버튼 동기화
+  ns["_sync_personality_ui"](layout, True)
+  assert len(pers_action.buttons) == 3
+  assert pers_action.selected == 2
+  ns["_sync_personality_ui"](layout, False)
+  assert len(pers_action.buttons) == 4
+  assert pers_action.selected == 3
+
+  # 3) 정차 + 조향/롱컨 OFF + 소프트홀드 OFF 전환 허용
+  sm["carControl"].latActive = False
+  sm["carState"].standstill = True
+  sm["carState"].vEgo = 0.0
+  ns["_toggle_callback"](layout, False, STOCK_E2E_LONGITUDINAL_PARAM)
+  assert params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) is False
+  assert params.get_bool("OnroadCycleRequested") is True
+
+
+def test_mici_toggle_save_order_and_safety_lock_from_production_source():
+  """mici/layouts/settings/toggles.py의 실제 _on_stock_e2e_toggle이 BigParamControl 순서에서도 ON<->OFF 저장 및 잠금을 준수하는지 검증."""
+  toggles_path = Path(__file__).parents[2] / "ui" / "mici" / "layouts" / "settings" / "toggles.py"
+  tree = ast.parse(toggles_path.read_text(encoding="utf-8"))
+  cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "TogglesLayoutMici")
+  methods = {
+    n.name: n for n in cls.body
+    if isinstance(n, ast.FunctionDef) and n.name in ("_sync_personality_ui", "_update_toggles", "_on_stock_e2e_toggle")
+  }
+
+  params = FakeParams({STOCK_E2E_LONGITUDINAL_PARAM: True, "LongitudinalPersonality": 3})
+  restarts = []
+  sm_ok = {"selfdriveState": SimpleNamespace(enabled=False), "carControl": SimpleNamespace(latActive=False, longActive=False), "carState": SimpleNamespace(standstill=True, vEgo=0.0, softHoldActive=0)}
+  class _SM(dict):
+    pass
+  sm = _SM(sm_ok)
+  sm.alive = {k: True for k in sm_ok}
+  sm.valid = {k: True for k in sm_ok}
+  fake_ui = SimpleNamespace(
+    params=params,
+    CP=SimpleNamespace(openpilotLongitudinalControl=True, alphaLongitudinalAvailable=True),
+    has_longitudinal_control=False,
+    started=True,
+    engaged=False,
+    sm=sm,
+    update_params=lambda: None,
+  )
+
+  ns = {
+    "ui_state": fake_ui,
+    "STOCK_E2E_LONGITUDINAL_PARAM": STOCK_E2E_LONGITUDINAL_PARAM,
+    "STOCK_E2E_PERSONALITY_MAX": STOCK_E2E_PERSONALITY_MAX,
+    "can_toggle_stock_e2e_longitudinal": can_toggle_stock_e2e_longitudinal,
+    "has_stock_e2e_longitudinal_support": has_stock_e2e_longitudinal_support,
+    "normalize_stock_e2e_personality_int": normalize_stock_e2e_personality_int,
+    "restart_needed_callback": lambda state: restarts.append(state),
+  }
+  exec(compile(ast.Module(body=list(methods.values()), type_ignores=[]), str(toggles_path), "exec"), ns)
+
+  class FakeBigParamControl:
+    def __init__(self, key, checked, cb):
+      self.param = key
+      self._checked = checked
+      self._cb = cb
+      self.visible = True
+    def set_checked(self, v):
+      self._checked = bool(v)
+    def set_visible(self, v):
+      self.visible = bool(v)
+    def click(self):
+      # BigToggle -> BigParamControl 실제 실행 순서 재현
+      self._checked = not self._checked
+      self._cb(self._checked)
+      params.put_bool(self.param, self._checked)
+
+  class FakeMultiToggle:
+    def __init__(self, opts):
+      self._options = list(opts)
+      self.value = opts[0]
+      self.visible = True
+    def set_value(self, v):
+      self.value = v
+    def set_visible(self, v):
+      self.visible = bool(v)
+
+  layout = SimpleNamespace(
+    _personality_options_4=["aggressive", "standard", "relaxed", "moreRelaxed"],
+    _personality_options_3=["aggressive", "standard", "relaxed"],
+  )
+  layout._sync_personality_ui = lambda on: ns["_sync_personality_ui"](layout, on)
+  layout._update_toggles = lambda: ns["_update_toggles"](layout)
+  layout._on_stock_e2e_toggle = lambda st: ns["_on_stock_e2e_toggle"](layout, st)
+  layout._stock_e2e_btn = FakeBigParamControl(STOCK_E2E_LONGITUDINAL_PARAM, True, layout._on_stock_e2e_toggle)
+  layout._experimental_btn = FakeBigParamControl("ExperimentalMode", False, lambda _s: None)
+  layout._personality_toggle = FakeMultiToggle(layout._personality_options_4)
+  layout._refresh_toggles = (
+    (STOCK_E2E_LONGITUDINAL_PARAM, layout._stock_e2e_btn),
+    ("ExperimentalMode", layout._experimental_btn),
+  )
+
+  # 1) 정차 안전 상태에서 ON -> OFF: 저장 성공 & 4단계 복귀 & 재시작 요청
+  layout._stock_e2e_btn.click()
+  assert params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) is False
+  assert layout._stock_e2e_btn._checked is False
+  assert len(layout._personality_toggle._options) == 4
+  assert restarts == [False]
+
+  # 2) 상시 조향 주행 중 OFF -> ON 시도: 차단, 저장/재시작 없음
+  sm["carControl"].latActive = True
+  sm["carState"].standstill = False
+  sm["carState"].vEgo = 15.0
+  layout._stock_e2e_btn.click()
+  assert params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) is False
+  assert layout._stock_e2e_btn._checked is False
+  assert restarts == [False]
+
+  # 3) 정차 복귀 후 OFF -> ON: 저장 성공, personality 3->2 클램프, 3옵션 전환 & 재시작 요청
+  sm["carControl"].latActive = False
+  sm["carState"].standstill = True
+  sm["carState"].vEgo = 0.0
+  layout._stock_e2e_btn.click()
+  assert params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) is True
+  assert layout._stock_e2e_btn._checked is True
+  assert params.get("LongitudinalPersonality") == 2
+  assert len(layout._personality_toggle._options) == 3
+  assert layout._personality_toggle.value == "relaxed"
+  assert restarts == [False, True]

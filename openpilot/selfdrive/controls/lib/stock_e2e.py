@@ -2,6 +2,65 @@
 
 STOCK_E2E_LONGITUDINAL_PARAM = "StockE2ELongitudinal"
 STOCK_E2E_PERSONALITY_MAX = 3
+STOCK_ACCEL_MIN = -3.5
+STOCK_ACCEL_MAX = 2.0
+
+
+def has_stock_e2e_longitudinal_support(CP, has_longitudinal_control: bool = False) -> bool:
+  """차량에서 Stock 1.0 E2E 종방향 모드를 지원할 수 있는지 판정한다.
+
+  현대차 등에서는 AlphaLongitudinalEnabled=False여도 EnableRadarTracks 설정으로
+  CP.openpilotLongitudinalControl=True가 될 수 있으므로 실제 CP 값을 우선 반영한다.
+  """
+  if CP is None:
+    return True
+  return bool(getattr(CP, "openpilotLongitudinalControl", False) or has_longitudinal_control)
+
+
+def can_toggle_stock_e2e_longitudinal(ui_state) -> bool:
+  """StockE2ELongitudinal 토글 전환(온로드 프로세스 재시작 포함)이 안전한지 판정한다.
+
+  - 오프로드에서는 차량이 openpilot 종방향을 지원(또는 CP 미초기화)하면 허용.
+  - 온로드에서는 AlwaysLateral 상시 조향 중 프로세스 재시작으로 조향이 끊기지 않도록
+    정차 + 롱컨/조향 모두 비활성 + 소프트홀드 미작동 + 핵심 메시지 정상 수신일 때만 허용.
+  """
+  if ui_state is None:
+    return False
+  cp = getattr(ui_state, "CP", None)
+  has_long = getattr(ui_state, "has_longitudinal_control", False)
+  if cp is not None and not has_stock_e2e_longitudinal_support(cp, has_long):
+    return False
+  if not getattr(ui_state, "started", False):
+    return True
+  if getattr(ui_state, "engaged", False):
+    return False
+
+  sm = getattr(ui_state, "sm", None)
+  if sm is None:
+    return False
+  required = ("carState", "carControl", "selfdriveState")
+  alive = getattr(sm, "alive", None)
+  valid = getattr(sm, "valid", None)
+  try:
+    if alive is not None and not all(bool(alive[k]) for k in required):
+      return False
+    if valid is not None and not all(bool(valid[k]) for k in required):
+      return False
+    ss = sm["selfdriveState"]
+    cc = sm["carControl"]
+    cs = sm["carState"]
+  except Exception:
+    return False
+
+  if bool(getattr(ss, "enabled", False)):
+    return False
+  if bool(getattr(cc, "latActive", False)) or bool(getattr(cc, "longActive", False)):
+    return False
+  if not bool(getattr(cs, "standstill", False)) or float(getattr(cs, "vEgo", 1.0)) >= 0.1:
+    return False
+  if int(getattr(cs, "softHoldActive", 0)) > 0:
+    return False
+  return True
 
 
 def is_stock_e2e_longitudinal(params, CP=None) -> bool:

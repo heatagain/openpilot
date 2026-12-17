@@ -11,7 +11,11 @@ from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
 from openpilot.selfdrive.modeld.constants import index_function, ModelConstants
 from openpilot.selfdrive.controls.radar_constants import LEAD_ACCEL_TAU
-from openpilot.selfdrive.controls.lib.stock_e2e import normalize_stock_e2e_personality
+from openpilot.selfdrive.controls.lib.stock_e2e import (
+  STOCK_ACCEL_MAX,
+  STOCK_ACCEL_MIN,
+  normalize_stock_e2e_personality,
+)
 from openpilot.selfdrive.carrot.traffic_stop import get_traffic_stop_distance_adjust, get_traffic_stop_obstacle_distance
 from openpilot.selfdrive.controls.lib.longitudinal_preview import LEAD_ACCEL_MIN_TRACK_FRAMES, LeadAccelResponseState, get_lead_accel_mpc_request
 from openpilot.selfdrive.controls.lib.longitudinal_cutout import cutout_obstacle_relief
@@ -74,6 +78,8 @@ STOCK_J_EGO_COST = 5.0
 STOCK_LEAD_DANGER_FACTOR = 0.75
 STOCK_COMFORT_BRAKE = 2.5
 STOCK_STOP_DISTANCE = 6.0
+CARROT_QP_SOLVER_ITER_MAX = 10
+STOCK_QP_SOLVER_ITER_MAX = 20
 MIN_X_LEAD_FACTOR = 0.5
 RADAR_RESIDUAL_DECAY_T = 2.0
 RADAR_RESIDUAL_W = np.exp(-T_IDXS / RADAR_RESIDUAL_DECAY_T)
@@ -266,7 +272,7 @@ def gen_long_ocp():
 
   # More iterations take too much time and less lead to inaccurate convergence in
   # some situations. Ideally we would run just 1 iteration to ensure fixed runtime.
-  ocp.solver_options.qp_solver_iter_max = 20
+  ocp.solver_options.qp_solver_iter_max = CARROT_QP_SOLVER_ITER_MAX
   ocp.solver_options.qp_tol = 1e-3
 
   # set prediction horizon
@@ -301,6 +307,8 @@ class LongitudinalMpc:
   def reset(self):
     self._cost_key = None
     self._cost_solver = None
+    self._qp_iter_max = None
+    self._qp_iter_solver = None
     # self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
     self.solver.reset()
     # self.solver.options_set('print_level', 2)
@@ -361,6 +369,18 @@ class LongitudinalMpc:
     self._cost_key = key
     self._cost_solver = self.solver
 
+  def _set_qp_iter_max(self, max_iter: int):
+    """OFF 모드의 컴파일 기본값(10)을 보존하면서 ON 모드에서만 런타임 반복 상한(20)을 적용한다."""
+    if getattr(self, "_qp_iter_max", None) == max_iter and getattr(self, "_qp_iter_solver", None) is self.solver:
+      return
+    if hasattr(self.solver, "options_set"):
+      try:
+        self.solver.options_set("qp_iter_max", int(max_iter))
+      except Exception:
+        pass
+    self._qp_iter_max = int(max_iter)
+    self._qp_iter_solver = self.solver
+
   def set_weights(self, prev_accel_constraint=True,
                   personality=log.LongitudinalPersonality.standard,
                   jerk_factor=1.0,
@@ -369,6 +389,7 @@ class LongitudinalMpc:
                   jerk_cost_factor=1.0):
     #jerk_factor = get_jerk_factor(personality)
     if self.mode == 'acc':
+      self._set_qp_iter_max(CARROT_QP_SOLVER_ITER_MAX)
       a_change_cost = get_a_change_cost(
         prev_accel_constraint, a_change_cost_starting, a_change_cost_factor,
       )
@@ -377,6 +398,7 @@ class LongitudinalMpc:
                       a_change_cost, jerk_factor * applied_jerk_cost_factor * J_EGO_COST]
       constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
     elif self.mode == 'blended':
+      self._set_qp_iter_max(CARROT_QP_SOLVER_ITER_MAX)
       a_change_cost = 40.0 if prev_accel_constraint else 0
       cost_weights = [0., 0.1, 0.2, 5.0, a_change_cost, 1.0]
       constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
@@ -393,6 +415,7 @@ class LongitudinalMpc:
                             personality=log.LongitudinalPersonality.standard):
     """오픈파일럿 1.0 순정 선행차 전용 MPC 가중치를 적용한다."""
     self.mode = 'stock_e2e'
+    self._set_qp_iter_max(STOCK_QP_SOLVER_ITER_MAX)
     jerk_factor = get_jerk_factor_stock(personality)
     a_change_cost = A_CHANGE_COST if prev_accel_constraint else 0.0
     cost_weights = [STOCK_X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST,
@@ -472,7 +495,7 @@ class LongitudinalMpc:
       a_lead_tau = LEAD_ACCEL_TAU
       model_prob = 0.0
 
-    min_x_lead = MIN_X_LEAD_FACTOR * (v_ego + v_lead) * (v_ego - v_lead) / (-ACCEL_MIN * 2)
+    min_x_lead = MIN_X_LEAD_FACTOR * (v_ego + v_lead) * (v_ego - v_lead) / (-STOCK_ACCEL_MIN * 2)
     x_lead = np.clip(x_lead, min_x_lead, 1e8)
     v_lead = np.clip(v_lead, 0.0, 1e8)
     a_lead = np.clip(a_lead, -10., 5.)
@@ -485,7 +508,7 @@ class LongitudinalMpc:
       a_lead_traj = np.clip(a_model + (a_lead - a_model[0]) * RADAR_RESIDUAL_W, -10., np.maximum(a_radar, CLIP_MODEL_LEAD_ACCEL))
       lead_xv = self.integrate_lead(x_lead, v_lead, a_lead_traj)
 
-      x_obs_radar = radar_xv[0, 0] + get_stopped_equivalence_factor_stock(radar_xv[0, 1], brake=max(-ACCEL_MIN, -a_lead))
+      x_obs_radar = radar_xv[0, 0] + get_stopped_equivalence_factor_stock(radar_xv[0, 1], brake=max(-STOCK_ACCEL_MIN, -a_lead))
       d_hi, d_lo = (STOCK_STOP_DISTANCE + get_stopped_equivalence_factor_stock(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
       w = float(np.interp(x_obs_radar, [d_lo, d_hi + 0.5], [1.0, 0.0]))
 
@@ -507,9 +530,11 @@ class LongitudinalMpc:
     lead_two_status = bool(getattr(radarstate.leadTwo, 'status', getattr(radarstate.leadTwo, 'present', False)))
     self.status = lead_one_status or lead_two_status
 
-    model_leads = modelV2.leadsV3 if (modelV2 is not None and len(modelV2.leadsV3) >= 2) else None
+    model_leads = modelV2.leadsV3 if (modelV2 is not None and len(modelV2.leadsV3) >= 1) else None
     lead_xv_0, lead_v_0 = self.process_lead_stock(model_leads[0] if model_leads is not None else None, radarstate.leadOne)
-    lead_xv_1, lead_v_1 = self.process_lead_stock(model_leads[1] if model_leads is not None else None, radarstate.leadTwo)
+    # 당근 보쉬 radard의 leadTwo는 cut-in 후보 등 보조 레이더 트랙일 수 있어
+    # leadsV3[1]과 다른 물체일 가능성이 있으므로 레이더 전용 궤적으로 계산한다.
+    lead_xv_1, lead_v_1 = self.process_lead_stock(None, radarstate.leadTwo)
 
     lead_0_obstacle = lead_xv_0[:, 0] + get_stopped_equivalence_factor_stock(lead_xv_0[:, 1])
     lead_1_obstacle = lead_xv_1[:, 0] + get_stopped_equivalence_factor_stock(lead_xv_1[:, 1])
@@ -522,8 +547,8 @@ class LongitudinalMpc:
       self.solver.set(i, "yref", self.yref[i])
     self.solver.set(N, "yref", self.yref[N][:COST_E_DIM])
 
-    self.params[:, 0] = ACCEL_MIN
-    self.params[:, 1] = ACCEL_MAX
+    self.params[:, 0] = STOCK_ACCEL_MIN
+    self.params[:, 1] = STOCK_ACCEL_MAX
     self.params[:, 2] = np.min(x_obstacles, axis=1)
     self.params[:, 3] = np.copy(self.prev_a)
     self.params[:, 4] = t_follow
