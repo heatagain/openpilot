@@ -78,8 +78,6 @@ STOCK_J_EGO_COST = 5.0
 STOCK_LEAD_DANGER_FACTOR = 0.75
 STOCK_COMFORT_BRAKE = 2.5
 STOCK_STOP_DISTANCE = 6.0
-CARROT_QP_SOLVER_ITER_MAX = 10
-STOCK_QP_SOLVER_ITER_MAX = 20
 MIN_X_LEAD_FACTOR = 0.5
 RADAR_RESIDUAL_DECAY_T = 2.0
 RADAR_RESIDUAL_W = np.exp(-T_IDXS / RADAR_RESIDUAL_DECAY_T)
@@ -272,7 +270,9 @@ def gen_long_ocp():
 
   # More iterations take too much time and less lead to inaccurate convergence in
   # some situations. Ideally we would run just 1 iteration to ensure fixed runtime.
-  ocp.solver_options.qp_solver_iter_max = CARROT_QP_SOLVER_ITER_MAX
+  # 기기용 acados 0.2.2 Cython(options_set)은 qp_iter_max 런타임 변경을 지원하지 않으므로,
+  # OFF 모드 무영향 및 단일 솔버 공존을 위해 컴파일 상한 10을 유지한다(순정 1.0은 20).
+  ocp.solver_options.qp_solver_iter_max = 10
   ocp.solver_options.qp_tol = 1e-3
 
   # set prediction horizon
@@ -307,8 +307,6 @@ class LongitudinalMpc:
   def reset(self):
     self._cost_key = None
     self._cost_solver = None
-    self._qp_iter_max = None
-    self._qp_iter_solver = None
     # self.solver = AcadosOcpSolverCython(MODEL_NAME, ACADOS_SOLVER_TYPE, N)
     self.solver.reset()
     # self.solver.options_set('print_level', 2)
@@ -369,18 +367,6 @@ class LongitudinalMpc:
     self._cost_key = key
     self._cost_solver = self.solver
 
-  def _set_qp_iter_max(self, max_iter: int):
-    """OFF 모드의 컴파일 기본값(10)을 보존하면서 ON 모드에서만 런타임 반복 상한(20)을 적용한다."""
-    if getattr(self, "_qp_iter_max", None) == max_iter and getattr(self, "_qp_iter_solver", None) is self.solver:
-      return
-    if hasattr(self.solver, "options_set"):
-      try:
-        self.solver.options_set("qp_iter_max", int(max_iter))
-      except Exception:
-        pass
-    self._qp_iter_max = int(max_iter)
-    self._qp_iter_solver = self.solver
-
   def set_weights(self, prev_accel_constraint=True,
                   personality=log.LongitudinalPersonality.standard,
                   jerk_factor=1.0,
@@ -389,7 +375,6 @@ class LongitudinalMpc:
                   jerk_cost_factor=1.0):
     #jerk_factor = get_jerk_factor(personality)
     if self.mode == 'acc':
-      self._set_qp_iter_max(CARROT_QP_SOLVER_ITER_MAX)
       a_change_cost = get_a_change_cost(
         prev_accel_constraint, a_change_cost_starting, a_change_cost_factor,
       )
@@ -398,7 +383,6 @@ class LongitudinalMpc:
                       a_change_cost, jerk_factor * applied_jerk_cost_factor * J_EGO_COST]
       constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
     elif self.mode == 'blended':
-      self._set_qp_iter_max(CARROT_QP_SOLVER_ITER_MAX)
       a_change_cost = 40.0 if prev_accel_constraint else 0
       cost_weights = [0., 0.1, 0.2, 5.0, a_change_cost, 1.0]
       constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
@@ -415,7 +399,6 @@ class LongitudinalMpc:
                             personality=log.LongitudinalPersonality.standard):
     """오픈파일럿 1.0 순정 선행차 전용 MPC 가중치를 적용한다."""
     self.mode = 'stock_e2e'
-    self._set_qp_iter_max(STOCK_QP_SOLVER_ITER_MAX)
     jerk_factor = get_jerk_factor_stock(personality)
     a_change_cost = A_CHANGE_COST if prev_accel_constraint else 0.0
     cost_weights = [STOCK_X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST,

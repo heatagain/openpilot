@@ -145,13 +145,21 @@ class FakeAcadosSolver:
     self.yref = {}
     self.p = {}
     self.x = {}
-    self.options = {}
     self.lbx = None
     self.ubx = None
     self.solved = 0
 
   def options_set(self, field, value):
-    self.options[field] = value
+    # 실제 기기용 comma_deps_acados 0.2.2 Cython 허용 목록과 동일하게 검증
+    allowed = {
+      "print_level", "rti_phase", "initialize_t_slacks", "qp_warm_start",
+      "line_search_use_sufficient_descent", "full_step_dual", "globalization_use_SOC", "warm_start_first_qp",
+      "step_length", "tol_eq", "tol_stat", "tol_ineq", "tol_comp", "alpha_min", "alpha_reduction",
+      "eps_sufficient_descent", "qp_tol_stat", "qp_tol_eq", "qp_tol_ineq", "qp_tol_comp", "qp_tau_min", "qp_mu0",
+      "globalization",
+    }
+    if field not in allowed:
+      raise Exception(f"AcadosOcpSolverCython.options_set() does not support field {field}.")
 
   def cost_set(self, i, field, value):
     if field == "W":
@@ -354,13 +362,11 @@ def test_long_mpc_stock_e2e_lead_fusion_and_fallback(monkeypatch):
   assert mpc.params[0, 6] == pytest.approx(2.5)
   assert mpc.params[0, 7] == pytest.approx(6.0)
   assert mpc.source == "lead0"
-  assert mpc.solver.options.get("qp_iter_max") == lmpc_mod.STOCK_QP_SOLVER_ITER_MAX
 
-  # OFF 모드(acc)로 전환하면 qp_iter_max=10으로 복귀하고 컴파일 기본값도 10 유지
-  mpc.mode = "acc"
-  mpc.set_weights(prev_accel_constraint=True)
-  assert mpc.solver.options.get("qp_iter_max") == lmpc_mod.CARROT_QP_SOLVER_ITER_MAX
-  assert lmpc_mod.CARROT_QP_SOLVER_ITER_MAX == 10
+  # 단일 솔버 공존: gen_long_ocp의 컴파일 상한은 기존 carrot-wip(10) 유지, 미지원 options_set 호출 없음
+  lmpc_src = Path(lmpc_mod.__file__).read_text(encoding="utf-8")
+  assert "ocp.solver_options.qp_solver_iter_max = 10" in lmpc_src
+  assert "qp_iter_max" not in lmpc_src.replace("# 기기용 acados 0.2.2 Cython(options_set)은 qp_iter_max 런타임 변경을 지원하지 않으므로,", "")
 
   # leadTwo는 당근 보쉬 cut-in 후보이므로 leadsV3[1].a와 융합하지 않고 레이더 궤적만 사용
   mpc.set_weights_stock_e2e(prev_accel_constraint=True)
@@ -381,7 +387,6 @@ def test_long_mpc_stock_e2e_lead_fusion_and_fallback(monkeypatch):
   mpc.update_stock_e2e(model_v2, radar_state, personality=log.LongitudinalPersonality.standard)
   assert mpc.mode == "stock_e2e"
   assert mpc.solution_status == 0
-  assert mpc.solver.options.get("qp_iter_max") == lmpc_mod.STOCK_QP_SOLVER_ITER_MAX
 
 
 # ---------------------------------------------------------------------------
@@ -835,9 +840,10 @@ def test_onroad_toggle_safety_guard_blocks_always_lateral_and_softhold():
   # 엘란트라(EnableRadarTracks>0 -> opLong=True, AlphaLongitudinalEnabled=False)에서 오프로드 전환 허용
   assert has_stock_e2e_longitudinal_support(cp_elantra, False) is True
   assert can_toggle_stock_e2e_longitudinal(make_ui(started=False, cp=cp_elantra, has_long=False)) is True
-  # 순정 ACC 전용 차량은 오프로드에서도 차단
+  # 순정 ACC 전용 차량은 has_longitudinal_control=True여도 실제 CP=False를 우선해 차단
   assert has_stock_e2e_longitudinal_support(cp_stock_acc, False) is False
-  assert can_toggle_stock_e2e_longitudinal(make_ui(started=False, cp=cp_stock_acc, has_long=False)) is False
+  assert has_stock_e2e_longitudinal_support(cp_stock_acc, True) is False
+  assert can_toggle_stock_e2e_longitudinal(make_ui(started=False, cp=cp_stock_acc, has_long=True)) is False
 
   # P0 재현: 롱컨 OFF + 상시 조향 ON + 54 km/h(15 m/s) 주행 중 차단
   assert can_toggle_stock_e2e_longitudinal(make_ui(lat_active=True, standstill=False, v_ego=15.0)) is False

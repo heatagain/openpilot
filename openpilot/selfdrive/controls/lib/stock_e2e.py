@@ -9,12 +9,12 @@ STOCK_ACCEL_MAX = 2.0
 def has_stock_e2e_longitudinal_support(CP, has_longitudinal_control: bool = False) -> bool:
   """차량에서 Stock 1.0 E2E 종방향 모드를 지원할 수 있는지 판정한다.
 
-  현대차 등에서는 AlphaLongitudinalEnabled=False여도 EnableRadarTracks 설정으로
-  CP.openpilotLongitudinalControl=True가 될 수 있으므로 실제 CP 값을 우선 반영한다.
+  CP가 존재하면 런타임(is_stock_e2e_longitudinal)과 100% 동일하게
+  CP.openpilotLongitudinalControl만 기준으로 판정한다.
   """
   if CP is None:
     return True
-  return bool(getattr(CP, "openpilotLongitudinalControl", False) or has_longitudinal_control)
+  return bool(getattr(CP, "openpilotLongitudinalControl", False))
 
 
 def can_toggle_stock_e2e_longitudinal(ui_state) -> bool:
