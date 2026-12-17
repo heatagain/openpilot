@@ -23,7 +23,15 @@ from openpilot.common.transformations.model import get_warp_matrix
 from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_observer import BoundaryObserver
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
-from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, get_curvature_from_plan
+from openpilot.selfdrive.controls.lib.drive_helpers import (
+  get_accel_from_plan,
+  get_accel_from_plan_stock,
+  get_curvature_from_plan,
+  get_curvature_from_plan_stock,
+  should_stop,
+  smooth_value,
+)
+from openpilot.selfdrive.controls.lib.stock_e2e import is_stock_e2e_longitudinal
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.compile_modeld import make_input_queues, WARP_INPUTS, POLICY_INPUTS
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -92,28 +100,35 @@ def get_lat_smooth_seconds_dynamic(model_output: dict[str, np.ndarray],
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
-                          lat_action_t: float, long_action_t: float, v_ego: float, lat_smooth_seconds: float, vEgoStopping: float) -> log.ModelDataV2.Action:
+                          lat_action_t: float, long_action_t: float, v_ego: float, lat_smooth_seconds: float, vEgoStopping: float,
+                          stock_e2e_longitudinal: bool = False) -> log.ModelDataV2.Action:
   plan = model_output['plan'][0]
-  desired_accel, should_stop, _, desired_velocity_now = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
+  desired_accel, plan_should_stop, _, desired_velocity_now = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
                                                    plan[:,Plan.ACCELERATION][:,0],
                                                    ModelConstants.T_IDXS,
                                                    action_t=long_action_t,
                                                    vEgoStopping=vEgoStopping)
   if 'action' not in model_output:
-    #plan = model_output['plan'][0]
-    #desired_accel, should_stop = get_accel_from_plan(plan[:,Plan.VELOCITY][:,0],
-    #                                                 plan[:,Plan.ACCELERATION][:,0],
-    #                                                 ModelConstants.T_IDXS,
-    #                                                 action_t=long_action_t)
-    desired_curvature = get_curvature_from_plan(plan[:,Plan.T_FROM_CURRENT_EULER][:,2],
-                                                plan[:,Plan.ORIENTATION_RATE][:,2],
+    if stock_e2e_longitudinal:
+      desired_accel = get_accel_from_plan_stock(plan[:,Plan.VELOCITY][:,0],
+                                                plan[:,Plan.ACCELERATION][:,0],
                                                 ModelConstants.T_IDXS,
-                                                v_ego,
-                                                lat_action_t)
+                                                action_t=long_action_t)
+      desired_curvature = get_curvature_from_plan_stock(plan[:,Plan.T_FROM_CURRENT_EULER][:,2],
+                                                        plan[:,Plan.ORIENTATION_RATE][:,2],
+                                                        ModelConstants.T_IDXS,
+                                                        v_ego,
+                                                        lat_action_t)
+    else:
+      desired_curvature = get_curvature_from_plan(plan[:,Plan.T_FROM_CURRENT_EULER][:,2],
+                                                  plan[:,Plan.ORIENTATION_RATE][:,2],
+                                                  ModelConstants.T_IDXS,
+                                                  v_ego,
+                                                  lat_action_t)
   else:
     desired_accel = model_output['action'][0,1]
     desired_curvature = model_output['action'][0,0] / (max(2.5, v_ego))**2
-    #should_stop = (v_ego < 0.3 and desired_accel < 0.1)
+  stop = should_stop(v_ego, desired_accel) if stock_e2e_longitudinal else plan_should_stop
   desired_accel = smooth_value(desired_accel, prev_action.desiredAcceleration, LONG_SMOOTH_SECONDS)
   desired_velocity_now = smooth_value(desired_velocity_now, prev_action.desiredVelocity, LONG_SMOOTH_SECONDS)
 
@@ -124,7 +139,7 @@ def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.
 
   return log.ModelDataV2.Action(desiredCurvature=float(desired_curvature),
                                 desiredAcceleration=float(desired_accel),
-                                shouldStop=bool(should_stop),
+                                shouldStop=bool(stop),
                                 desiredVelocity=float(desired_velocity_now))
 
 class ModelState:
@@ -412,6 +427,7 @@ def main(demo=False):
 
   # TODO this needs more thought, use .2s extra for now to estimate other delays
   # TODO Move smooth seconds to action function
+  stock_e2e_longitudinal = is_stock_e2e_longitudinal(params, CP)
   lat_delay = CP.steerActuatorDelay + .2 + LAT_SMOOTH_SECONDS
   long_delay = CP.longitudinalActuatorDelay + LONG_SMOOTH_SECONDS
   prev_action = log.ModelDataV2.Action()
@@ -443,7 +459,8 @@ def main(demo=False):
     if frame % 100 == 0:
       custom_lat_delay = params.get_float("SteerActuatorDelay") * 0.01
       lat_smooth_seconds = params.get_float("LatSmoothSec") * 0.01
-      long_delay = params.get_float("LongActuatorDelay")*0.01
+      if not stock_e2e_longitudinal:
+        long_delay = params.get_float("LongActuatorDelay")*0.01
       vEgoStopping = get_stopping_speed(params)
       camera_yaw_trim_deg = params.get_float("CameraYawTrimDeg") * 0.01
       # eGPU power follows ignition on the vehicle. Keep UI state current when
@@ -575,7 +592,10 @@ def main(demo=False):
       else:
         lat_delay_dynamic = sm["liveDelay"].lateralDelay + lat_smooth_seconds_dynamic
 
-      action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smooth_seconds_dynamic, vEgoStopping)
+      action = get_action_from_model(
+        model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smooth_seconds_dynamic, vEgoStopping,
+        stock_e2e_longitudinal=stock_e2e_longitudinal,
+      )
       prev_action = action
       fill_model_msg(modelv2_send, model_output, action,
                      publish_state, meta_main.frame_id, meta_extra.frame_id, frame_id,

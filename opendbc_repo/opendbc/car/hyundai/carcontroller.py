@@ -25,6 +25,7 @@ LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 from openpilot.common.params import Params
 from openpilot.common.runtime_diagnostics import PhaseTiming
+from openpilot.selfdrive.controls.lib.stock_e2e import is_stock_e2e_longitudinal
 
 # EPS faults if you apply torque while the steering angle is above 90 degrees for more than 1 second
 # All slightly below EPS thresholds to avoid fault
@@ -218,7 +219,8 @@ class CarController(CarControllerBase):
                               if pedal_interceptor_params is not None else None)
     self.last_button_frame = 0
 
-    self.hyundai_jerk = HyundaiJerk()
+    self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(Params(), CP)
+    self.hyundai_jerk = HyundaiJerk(stock_e2e_longitudinal=self.stock_e2e_longitudinal)
     self.speedCameraHapticEndFrame = 0
     self.hapticFeedbackWhenSpeedCamera = 0
     self.max_angle_frames = MAX_ANGLE_FRAMES
@@ -981,8 +983,9 @@ class CarController(CarControllerBase):
     return 0
 
 class HyundaiJerk:
-  def __init__(self):
+  def __init__(self, stock_e2e_longitudinal=False):
     self.params = Params()
+    self.stock_e2e_longitudinal = bool(stock_e2e_longitudinal)
     self.jerk = 0.0
     self.jerk_u = self.jerk_l = 0.0
     self.cb_upper = self.cb_lower = 0.0
@@ -993,6 +996,10 @@ class HyundaiJerk:
     self.jerk_error_filter = MyMovingAverage(max(1, round(CANFD_JERK_ERROR_FILTER_TIME / DT_CTRL)), 0.0)
 
   def check_carrot_cruise(self, CC, CS, hud_control, stopping, accel, a_target):
+    if getattr(self, "stock_e2e_longitudinal", False):
+      self.carrot_cruise = 0
+      self.carrot_cruise_accel = CS.out.aEgo
+      return
     carrot_cruise_decel = self.params.get_float("CarrotCruiseDecel")
     carrot_cruise_atc_decel = self.params.get_float("CarrotCruiseAtcDecel")
     if carrot_cruise_atc_decel >= 0 and 0 < hud_control.atcDistance < 500:
@@ -1014,6 +1021,20 @@ class HyundaiJerk:
 
   def make_jerk(self, CP, CS, accel, actuators, hud_control):
     canfd = bool(CP.flags & HyundaiFlags.CANFD)
+    if getattr(self, "stock_e2e_longitudinal", False):
+      # 오픈파일럿 1.0 순정 현대차 CAN/CAN-FD Jerk/ComfortBand 설정 적용
+      self.accel_request_history.clear()
+      self.jerk_error_filter.set_all(0.0)
+      self.jerk = 0.0
+      self.cb_upper = 0.0
+      self.cb_lower = 0.0
+      if actuators.longControlState == LongCtrlState.off:
+        self.jerk_u = 3.0
+        self.jerk_l = 1.0 if canfd else 5.0
+      else:
+        self.jerk_u = 3.0 if actuators.longControlState == LongCtrlState.pid else 1.0
+        self.jerk_l = 5.0
+      return
     jerk_u_min = CANFD_JERK_UPPER_MIN if canfd else self.jerk_u_min
     if actuators.longControlState == LongCtrlState.stopping:
       self.jerk = jerk_u_min / 2 - CS.out.aEgo

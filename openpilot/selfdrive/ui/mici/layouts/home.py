@@ -123,7 +123,8 @@ class MiciHomeLayout(Widget):
     self._update_params()
 
   def _update_params(self):
-    self._experimental_mode = ui_state.params.get_bool("ExperimentalMode")
+    stock_e2e = ui_state.params.get_bool("StockE2ELongitudinal")
+    self._experimental_mode = stock_e2e or ui_state.params.get_bool("ExperimentalMode")
 
   @staticmethod
   def _read_network_address(params_memory) -> str:
@@ -141,7 +142,7 @@ class MiciHomeLayout(Widget):
     if self._mouse_down_t is not None:
       if not self._carrot_web_pressed and time.monotonic() - self._mouse_down_t > 0.5:
         # long gating for experimental mode - only allow toggle if longitudinal control is available
-        if ui_state.has_longitudinal_control:
+        if ui_state.has_longitudinal_control and not ui_state.params.get_bool("StockE2ELongitudinal"):
           self._experimental_mode = not self._experimental_mode
           ui_state.params.put("ExperimentalMode", self._experimental_mode)
         self._mouse_down_t = None

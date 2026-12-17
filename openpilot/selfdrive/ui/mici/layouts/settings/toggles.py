@@ -5,6 +5,10 @@ from openpilot.selfdrive.ui.mici.widgets.button import BigParamControl, BigMulti
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.selfdrive.ui.layouts.settings.common import restart_needed_callback
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.controls.lib.stock_e2e import (
+  STOCK_E2E_LONGITUDINAL_PARAM,
+  normalize_stock_e2e_personality_int,
+)
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
 
@@ -14,6 +18,7 @@ class TogglesLayoutMici(NavScroller):
     super().__init__()
 
     self._personality_toggle = BigMultiParamToggle("driving personality", "LongitudinalPersonality", ["aggressive", "standard", "relaxed", "moreRelaxed"])
+    self._stock_e2e_btn = BigParamControl("stock 1.0 e2e long", STOCK_E2E_LONGITUDINAL_PARAM, toggle_callback=self._on_stock_e2e_toggle)
     self._experimental_btn = BigParamControl("experimental mode", "ExperimentalMode")
     is_metric_toggle = BigParamControl("use metric units", "IsMetric")
     ldw_toggle = BigParamControl("lane departure warnings", "IsLdwEnabled")
@@ -24,6 +29,7 @@ class TogglesLayoutMici(NavScroller):
 
     self._scroller.add_widgets([
       self._personality_toggle,
+      self._stock_e2e_btn,
       self._experimental_btn,
       is_metric_toggle,
       ldw_toggle,
@@ -35,6 +41,7 @@ class TogglesLayoutMici(NavScroller):
 
     # Toggle lists
     self._refresh_toggles = (
+      (STOCK_E2E_LONGITUDINAL_PARAM, self._stock_e2e_btn),
       ("ExperimentalMode", self._experimental_btn),
       ("IsMetric", is_metric_toggle),
       ("IsLdwEnabled", ldw_toggle),
@@ -45,6 +52,7 @@ class TogglesLayoutMici(NavScroller):
     )
 
     enable_openpilot.set_enabled(lambda: not ui_state.engaged)
+    self._stock_e2e_btn.set_enabled(lambda: not ui_state.engaged)
     record_front.set_enabled(False if ui_state.params.get_bool("RecordFrontLock") else (lambda: not ui_state.engaged))
     record_mic.set_enabled(lambda: not ui_state.engaged)
 
@@ -72,11 +80,14 @@ class TogglesLayoutMici(NavScroller):
 
     # CP gating for experimental mode
     if ui_state.CP is not None:
+      stock_e2e_on = ui_state.params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and ui_state.has_longitudinal_control
       if ui_state.has_longitudinal_control:
-        self._experimental_btn.set_visible(True)
+        self._stock_e2e_btn.set_visible(True)
+        self._experimental_btn.set_visible(not stock_e2e_on)
         self._personality_toggle.set_visible(True)
       else:
         # no long for now
+        self._stock_e2e_btn.set_visible(False)
         self._experimental_btn.set_visible(False)
         self._experimental_btn.set_checked(False)
         #self._personality_toggle.set_visible(False)
@@ -85,3 +96,13 @@ class TogglesLayoutMici(NavScroller):
     # Refresh toggles from params to mirror external changes
     for key, item in self._refresh_toggles:
       item.set_checked(ui_state.params.get_bool(key))
+
+  def _on_stock_e2e_toggle(self, state: bool):
+    if state:
+      current = ui_state.params.get("LongitudinalPersonality", return_default=True)
+      clamped = normalize_stock_e2e_personality_int(current)
+      if clamped != current:
+        ui_state.params.put("LongitudinalPersonality", clamped)
+        self._personality_toggle.set_value(self._personality_toggle._options[clamped])
+    self._update_toggles()
+    restart_needed_callback(state)

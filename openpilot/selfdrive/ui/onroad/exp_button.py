@@ -1,6 +1,7 @@
 import time
 import pyray as rl
 from openpilot.common.params import Params
+from openpilot.selfdrive.controls.lib.stock_e2e import STOCK_E2E_LONGITUDINAL_PARAM
 from openpilot.selfdrive.ui.ui_state import ui_state
 from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.widgets import Widget
@@ -63,6 +64,8 @@ class ExpButton(Widget):
     return self._experimental_mode
 
   def _is_toggle_allowed(self):
+    if self._params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM):
+      return False
     if not self._params.get_bool("ExperimentalModeConfirmed"):
       return False
 

@@ -10,6 +10,7 @@ from opendbc.car.hyundai.values import is_ray_pedal_control
 from openpilot.selfdrive.controls.lib.cruise_coasting import (
   CruiseCoastingControl, MAX_PLAN_AGE, coasting_relief, no_coasting_lead,
 )
+from openpilot.selfdrive.controls.lib.stock_e2e import is_stock_e2e_longitudinal
 
 CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 
@@ -21,6 +22,33 @@ STOPPING_ACCEL_MIN = -100
 STOPPING_ACCEL_MAX = -50
 
 LongCtrlState = car.CarControl.Actuators.LongControlState
+
+
+def long_control_state_trans_stock(active, long_control_state, should_stop, brake_pressed, cruise_standstill):
+  """오픈파일럿 1.0 순정 종방향 상태 천이(starting 상태 없음)."""
+  starting_condition = (not should_stop and
+                        not cruise_standstill and
+                        not brake_pressed)
+
+  if not active:
+    long_control_state = LongCtrlState.off
+
+  else:
+    if long_control_state == LongCtrlState.off:
+      if not starting_condition:
+        long_control_state = LongCtrlState.stopping
+      else:
+        long_control_state = LongCtrlState.pid
+
+    elif long_control_state == LongCtrlState.stopping:
+      if starting_condition:
+        long_control_state = LongCtrlState.pid
+
+    elif long_control_state == LongCtrlState.pid:
+      if should_stop:
+        long_control_state = LongCtrlState.stopping
+
+  return long_control_state
 
 
 def long_control_state_trans(CP, active, long_control_state, v_ego,
@@ -75,22 +103,31 @@ class LongControl:
 
 
     self.params = Params()
+    self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, CP)
     self.readParamCount = 0
     self._refresh_stopping_accel()
     self.j_lead = 0.0
 
     ray_pedal_control = is_ray_pedal_control(CP)
-    self.hyundai_fixed_longitudinal_tuning = CP.brand == "hyundai" and not ray_pedal_control
-    if self.hyundai_fixed_longitudinal_tuning:
-      self._apply_hyundai_longitudinal_tuning()
-    elif ray_pedal_control:
-      self._refresh_longitudinal_tuning()
-    elif CP.brand == "toyota":
-      self._apply_toyota_longitudinal_tuning()
-
-    self.use_accel_pid = False
-    if CP.brand == "toyota":
+    if self.stock_e2e_longitudinal:
+      # 오픈파일럿 1.0 순정 가속도 제어 루프: kp=0, ki=CP.longitudinalTuning.ki, kf=1.0
+      # (현대차 기본 kiV=[0.0]이므로 aTarget 순수 피드포워드 패스스루로 동작)
+      self.hyundai_fixed_longitudinal_tuning = False
       self.use_accel_pid = True
+      self.pid = PIDController(0.0, (CP.longitudinalTuning.kiBP, CP.longitudinalTuning.kiV),
+                               k_f=1.0, rate=1 / DT_CTRL)
+    else:
+      self.hyundai_fixed_longitudinal_tuning = CP.brand == "hyundai" and not ray_pedal_control
+      if self.hyundai_fixed_longitudinal_tuning:
+        self._apply_hyundai_longitudinal_tuning()
+      elif ray_pedal_control:
+        self._refresh_longitudinal_tuning()
+      elif CP.brand == "toyota":
+        self._apply_toyota_longitudinal_tuning()
+
+      self.use_accel_pid = False
+      if CP.brand == "toyota":
+        self.use_accel_pid = True
 
   def _refresh_stopping_accel(self):
     try:
@@ -111,6 +148,8 @@ class LongControl:
     self.pid.k_f = HYUNDAI_LONGITUDINAL_KF
 
   def _refresh_longitudinal_tuning(self):
+    if getattr(self, "stock_e2e_longitudinal", False):
+      return
     if self.hyundai_fixed_longitudinal_tuning:
       self._apply_hyundai_longitudinal_tuning()
     elif self.CP.brand == "toyota":
@@ -141,6 +180,34 @@ class LongControl:
     v_target_now = long_plan.vTargetNow
     j_target_now = long_plan.jTargetNow
     should_stop = long_plan.shouldStop
+
+    if getattr(self, "stock_e2e_longitudinal", False):
+      self.pid.neg_limit = accel_limits[0]
+      self.pid.pos_limit = accel_limits[1]
+
+      self.long_control_state = long_control_state_trans_stock(
+        active, self.long_control_state, should_stop, CS.brakePressed, CS.cruiseState.standstill,
+      )
+      if active and soft_hold_active:
+        self.long_control_state = LongCtrlState.stopping
+
+      if self.long_control_state == LongCtrlState.off:
+        self.reset()
+        output_accel = 0.0
+      elif self.long_control_state == LongCtrlState.stopping:
+        output_accel = self.last_output_accel
+        if soft_hold_active:
+          output_accel = self.CP.stopAccel
+        elif output_accel > self.CP.stopAccel:
+          output_accel = min(output_accel, 0.0)
+          output_accel -= 1.0 * DT_CTRL
+        self.reset()
+      else:  # LongCtrlState.pid
+        error = a_target_ff - CS.aEgo
+        output_accel = self.pid.update(error, speed=CS.vEgo, feedforward=a_target_ff)
+
+      self.last_output_accel = float(np.clip(output_accel, accel_limits[0], accel_limits[1]))
+      return self.last_output_accel, a_target_ff, j_target_now
 
     self.readParamCount += 1
     if self.readParamCount >= 100:

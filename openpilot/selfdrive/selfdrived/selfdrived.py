@@ -25,6 +25,10 @@ from openpilot.selfdrive.selfdrived.state import StateMachine
 from openpilot.selfdrive.selfdrived.impact_detector import ImpactDetector
 from openpilot.selfdrive.selfdrived.vehicle_faults import VehicleFaultMonitor
 from openpilot.selfdrive.controls.lib.radar_only_warning import RadarOnlyWarning
+from openpilot.selfdrive.controls.lib.stock_e2e import (
+  is_stock_e2e_longitudinal,
+  normalize_stock_e2e_personality_int,
+)
 from openpilot.selfdrive.carrot.radar_motion.timing import front_radar_distance_delay_s
 from openpilot.selfdrive.selfdrived.alertmanager import AlertManager, set_offroad_alert
 from openpilot.selfdrive.controls.lib.cutin_alert import (
@@ -141,7 +145,8 @@ class SelfdriveD:
     self.not_running_prev = None
     self._manager_frame = -1
     self._not_running = set()
-    self.experimental_mode = False
+    self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, self.CP)
+    self.experimental_mode = self.stock_e2e_longitudinal
     self.personality = self.read_personality_param()
     self.recalibrating_seen = False
     self.dm_lockout_set = self.params.get_bool("DriverTooDistracted")
@@ -825,14 +830,20 @@ class SelfdriveD:
 
   def read_personality_param(self):
     try:
-      return int(self.params.get('LongitudinalPersonality'))
+      personality = int(self.params.get('LongitudinalPersonality'))
     except (ValueError, TypeError):
-      return log.LongitudinalPersonality.standard
+      personality = int(log.LongitudinalPersonality.standard)
+    if getattr(self, 'stock_e2e_longitudinal', False):
+      return normalize_stock_e2e_personality_int(personality)
+    return personality
 
   def params_thread(self, evt):
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
-      self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
+      self.experimental_mode = (
+        True if self.stock_e2e_longitudinal
+        else (self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl)
+      )
       self.personality = self.read_personality_param()
       time.sleep(0.1)
 

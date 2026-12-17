@@ -9,6 +9,10 @@ from openpilot.selfdrive.carrot.cruise_gap import cruise_gap_levels, next_gap_pe
 from openpilot.selfdrive.carrot.bluetooth.model import BLUETOOTH_CANCEL, CommandReader, REMOTE_BUTTONS
 from openpilot.selfdrive.carrot.assistant_speed import AssistantSpeed
 from openpilot.selfdrive.car.toyota_pcm_speed import ToyotaPcmSetSpeedSync
+from openpilot.selfdrive.controls.lib.stock_e2e import (
+  STOCK_E2E_PERSONALITY_MAX,
+  is_stock_e2e_longitudinal,
+)
 
 from opendbc.car import structs
 GearShifter = structs.CarState.GearShifter
@@ -170,6 +174,7 @@ class VCruiseCarrot:
     self.frame = 0
     self.params_memory = Params("/dev/shm/params")
     self.params = Params()
+    self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, CP)
     self.v_cruise_kph = 20 #V_CRUISE_UNSET
     self.v_cruise_cluster_kph = 20 #V_CRUISE_UNSET
     self.v_cruise_kph_last = 20
@@ -745,11 +750,18 @@ class VCruiseCarrot:
         self._cruise_speed_initialized = True
 
       elif button_type == ButtonType.gapAdjustCruise:
-        longitudinalPersonalityMax = supported_gap_levels(self.params.get_int("LongitudinalPersonalityMax"))
-        gap_levels = cruise_gap_levels(self.params.get_int("CruiseGapLevels"), longitudinalPersonalityMax)
+        if getattr(self, "stock_e2e_longitudinal", False):
+          longitudinalPersonalityMax = STOCK_E2E_PERSONALITY_MAX
+          gap_levels = min(
+            cruise_gap_levels(self.params.get_int("CruiseGapLevels"), longitudinalPersonalityMax),
+            STOCK_E2E_PERSONALITY_MAX,
+          )
+        else:
+          longitudinalPersonalityMax = supported_gap_levels(self.params.get_int("LongitudinalPersonalityMax"))
+          gap_levels = cruise_gap_levels(self.params.get_int("CruiseGapLevels"), longitudinalPersonalityMax)
         if not self.CP.openpilotLongitudinalControl:
           gap_levels = longitudinalPersonalityMax
-        if remote == 'gapAdjustCruise' or CS.pcmCruiseGap == 0 or gap_levels < longitudinalPersonalityMax:
+        if remote == 'gapAdjustCruise' or CS.pcmCruiseGap == 0 or gap_levels < longitudinalPersonalityMax or getattr(self, "stock_e2e_longitudinal", False):
           personality = next_gap_personality(self.params.get_int('LongitudinalPersonality'), gap_levels)
         else:
           personality = int(np.clip(CS.pcmCruiseGap - 1, 0, longitudinalPersonalityMax - 1))
@@ -813,6 +825,10 @@ class VCruiseCarrot:
       if not CC.enabled:
         self._cruise_control(1, -1, "Cruise on (paddle decel)")
 
+    if getattr(self, "stock_e2e_longitudinal", False):
+      # 순정 1.0 E2E 모드에서는 당근 감속 전용 carrotCruise 모드를 개입시키지 않는다.
+      self.carrot_cruise_active = False
+
     updated_speed = self._update_cruise_state(CS, CC, v_cruise_kph)
     # Keep automatic engagement/disengagement checks, but let an explicit SET/RES
     # own the speed selected on this frame (e.g. simultaneous pedal release).
@@ -852,7 +868,7 @@ class VCruiseCarrot:
   def _auto_speed_up(self, v_cruise_kph):
     #if self._pause_auto_speed_up:
     #  return v_cruise_kph
-    if not self._pause_auto_speed_up and self.applyModelSpeed != 0.0:
+    if not getattr(self, "stock_e2e_longitudinal", False) and not self._pause_auto_speed_up and self.applyModelSpeed != 0.0:
       model_kph = self.model_v_kph * abs(self.applyModelSpeed)
       apply_speed = min(model_kph, self.nRoadLimitSpeed * 1.1)
 
@@ -980,7 +996,7 @@ class VCruiseCarrot:
           self._cruise_control(-1, 0, "Cruise off (lead car too close)")
       elif self.v_ego_kph_set < self.autoGasCancelSpeed:
         self._cruise_control(-1, 0, "Cruise off (gas speed)")
-      elif self.xState == 3:
+      elif not getattr(self, "stock_e2e_longitudinal", False) and self.xState == 3:
         v_cruise_kph = min(self.v_ego_kph_set, v_cruise_kph)
         self._cruise_control(-1, 3, "Cruise off (traffic sign)")
       elif CS.leftBlinker or CS.rightBlinker:

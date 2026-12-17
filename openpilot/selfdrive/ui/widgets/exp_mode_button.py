@@ -1,5 +1,6 @@
 import pyray as rl
 from openpilot.common.params import Params
+from openpilot.selfdrive.controls.lib.stock_e2e import STOCK_E2E_LONGITUDINAL_PARAM
 from openpilot.system.ui.lib.application import gui_app, FontWeight, FONT_SCALE
 from openpilot.system.ui.lib.multilang import tr
 from openpilot.system.ui.widgets import Widget
@@ -14,14 +15,16 @@ class ExperimentalModeButton(Widget):
     self.button_height = 125
 
     self.params = Params()
-    self.experimental_mode = self.params.get_bool("ExperimentalMode")
+    self.stock_e2e_mode = self.params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM)
+    self.experimental_mode = self.stock_e2e_mode or self.params.get_bool("ExperimentalMode")
 
     self.chill_pixmap = gui_app.texture("icons/couch.png", self.img_width, self.img_width)
     self.experimental_pixmap = gui_app.texture("icons/experimental_grey.png", self.img_width, self.img_width)
 
   def show_event(self):
     super().show_event()
-    self.experimental_mode = self.params.get_bool("ExperimentalMode")
+    self.stock_e2e_mode = self.params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM)
+    self.experimental_mode = self.stock_e2e_mode or self.params.get_bool("ExperimentalMode")
 
   def _get_gradient_colors(self):
     alpha = 0xCC if self.is_pressed else 0xFF
@@ -48,7 +51,10 @@ class ExperimentalModeButton(Widget):
     rl.draw_line_ex(rl.Vector2(line_x, rect.y), rl.Vector2(line_x, rect.y + rect.height), 3, separator_color)
 
     # Draw text label (left aligned)
-    text = tr("EXPERIMENTAL MODE ON") if self.experimental_mode else tr("CHILL MODE ON")
+    if self.stock_e2e_mode:
+      text = tr("STOCK 1.0 E2E ON")
+    else:
+      text = tr("EXPERIMENTAL MODE ON") if self.experimental_mode else tr("CHILL MODE ON")
     text_x = rect.x + self.horizontal_padding
     text_y = rect.y + rect.height / 2 - 45 * FONT_SCALE // 2  # Center vertically
 

@@ -8,6 +8,7 @@ from openpilot.common.swaglog import cloudlog
 from openpilot.common.runtime_diagnostics import RuntimeDiagnostics
 from openpilot.selfdrive.controls.lib.ldw import LaneDepartureWarning
 from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+from openpilot.selfdrive.controls.lib.stock_e2e import is_stock_e2e_longitudinal
 from openpilot.selfdrive.controls.lib.longitudinal_fast_radar import (
   FastRadarOverlay,
   RadarStateOverride,
@@ -47,6 +48,7 @@ def main():
   live_tracks_longitudinal = CP.brand == "hyundai" and radar_track_mode >= 1
 
   ldw = LaneDepartureWarning()
+  stock_e2e_longitudinal = is_stock_e2e_longitudinal(params, CP)
   longitudinal_planner = LongitudinalPlanner(CP)
   lateral_planner = LateralPlanner(CP, debug=False)
   fast_radar = FastRadarOverlay(
@@ -60,7 +62,7 @@ def main():
   sm = messaging.SubMaster(
     ['carControl', 'carState', 'controlsState', 'liveParameters', 'radarState',
      'liveTracks', 'modelV2', 'selfdriveState', 'carrotMan', 'carrotNavi', 'livePose'],
-    poll=(['modelV2', 'liveTracks'] if live_tracks_longitudinal else 'modelV2'),
+    poll=(['modelV2', 'liveTracks'] if (live_tracks_longitudinal and not stock_e2e_longitudinal) else 'modelV2'),
     ignore_avg_freq=['radarState'],
   )
   carrot = CarrotPlanner()
@@ -91,6 +93,7 @@ def main():
     )
     use_live_tracks_trigger = (
       live_tracks_longitudinal
+      and not stock_e2e_longitudinal
       and not sm['selfdriveState'].experimentalMode
       and getattr(carrot, 'mode', 'acc') == 'acc'
       and live_tracks_recent
@@ -136,6 +139,7 @@ def main():
         planner_sm['radarState'],
         stopping=(
           CP.openpilotLongitudinalControl
+          and not stock_e2e_longitudinal
           and sm['controlsState'].longControlState == car.CarControl.Actuators.LongControlState.stopping
           and not sm['selfdriveState'].experimentalMode
           and getattr(carrot, 'mode', 'acc') == 'acc'
@@ -166,7 +170,8 @@ def main():
         fast_lead_reason=(fast_result.lead_one_reason if fast_result is not None else 'inactive'),
       )
       timings['longitudinal_ms'] = (time.monotonic() - planner_start) * 1000
-      signal_shadow.record(planner_sm, carrot, longitudinal_planner.output_a_target, longitudinal_planner.output_should_stop)
+      if not stock_e2e_longitudinal:
+        signal_shadow.record(planner_sm, carrot, longitudinal_planner.output_a_target, longitudinal_planner.output_should_stop)
 
     if sm.updated['modelV2']:
       lateral_start = time.monotonic()

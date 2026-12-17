@@ -8,6 +8,11 @@ from openpilot.system.ui.lib.application import gui_app
 from openpilot.system.ui.lib.multilang import tr, tr_noop
 from openpilot.system.ui.widgets import DialogResult
 from openpilot.selfdrive.ui.ui_state import ui_state
+from openpilot.selfdrive.controls.lib.stock_e2e import (
+  STOCK_E2E_LONGITUDINAL_PARAM,
+  STOCK_E2E_PERSONALITY_MAX,
+  normalize_stock_e2e_personality_int,
+)
 
 PERSONALITY_TO_INT = log.LongitudinalPersonality.schema.enumerants
 
@@ -16,6 +21,11 @@ DESCRIPTIONS = {
   "OpenpilotEnabledToggle": tr_noop(
     "Use the openpilot system for adaptive cruise control and lane keep driver assistance. " +
     "Your attention is required at all times to use this feature."
+  ),
+  "StockE2ELongitudinal": tr_noop(
+    "Use openpilot 1.0 stock End-to-End longitudinal control (Scarab action + AccelBoost + CurveSpeed + lead-only MPC) " +
+    "while keeping Carrot AlwaysLateral, AutoCruise/SoftHold, and navigation speed ceilings. " +
+    "Turn OFF to use standard Carrot longitudinal control."
   ),
   "DisengageOnAccelerator": tr_noop("When enabled, pressing the accelerator pedal will disengage openpilot."),
   "LongitudinalPersonality": tr_noop(
@@ -46,6 +56,12 @@ class TogglesLayout(Widget):
         lambda: tr("Enable openpilot"),
         DESCRIPTIONS["OpenpilotEnabledToggle"],
         "chffr_wheel.png",
+        True,
+      ),
+      "StockE2ELongitudinal": (
+        lambda: tr("Stock 1.0 E2E Longitudinal"),
+        DESCRIPTIONS["StockE2ELongitudinal"],
+        "experimental.png",
         True,
       ),
       "ExperimentalMode": (
@@ -168,12 +184,20 @@ class TogglesLayout(Widget):
     )
 
     if ui_state.CP is not None:
+      stock_e2e_on = self._params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and ui_state.has_longitudinal_control
       if ui_state.has_longitudinal_control:
-        self._toggles["ExperimentalMode"].action_item.set_enabled(True)
-        self._toggles["ExperimentalMode"].set_description(e2e_description)
+        self._toggles[STOCK_E2E_LONGITUDINAL_PARAM].action_item.set_enabled(not ui_state.engaged)
+        self._toggles["ExperimentalMode"].action_item.set_enabled(not stock_e2e_on)
+        if stock_e2e_on:
+          self._toggles["ExperimentalMode"].set_description(
+            tr("Stock 1.0 E2E Longitudinal is enabled; End-to-End longitudinal control is always active.")
+          )
+        else:
+          self._toggles["ExperimentalMode"].set_description(e2e_description)
         self._long_personality_setting.action_item.set_enabled(True)
       else:
         # no long for now
+        self._toggles[STOCK_E2E_LONGITUDINAL_PARAM].action_item.set_enabled(False)
         self._toggles["ExperimentalMode"].action_item.set_enabled(False)
         self._toggles["ExperimentalMode"].action_item.set_state(False)
         #self._long_personality_setting.action_item.set_enabled(False)
@@ -203,7 +227,10 @@ class TogglesLayout(Widget):
     # these toggles need restart, block while engaged
     for toggle_def in self._toggle_defs:
       if self._toggle_defs[toggle_def][3] and toggle_def not in self._locked_toggles:
-        self._toggles[toggle_def].action_item.set_enabled(not ui_state.engaged)
+        if toggle_def == STOCK_E2E_LONGITUDINAL_PARAM and ui_state.CP is not None and not ui_state.has_longitudinal_control:
+          self._toggles[toggle_def].action_item.set_enabled(False)
+        else:
+          self._toggles[toggle_def].action_item.set_enabled(not ui_state.engaged)
 
   def _render(self, rect):
     self._scroller.render(rect)
@@ -238,8 +265,19 @@ class TogglesLayout(Widget):
       return
 
     self._params.put_bool(param, state)
+    if param == STOCK_E2E_LONGITUDINAL_PARAM:
+      if state:
+        current = self._params.get("LongitudinalPersonality", return_default=True)
+        clamped = normalize_stock_e2e_personality_int(current)
+        if clamped != current:
+          self._params.put("LongitudinalPersonality", clamped)
+          self._long_personality_setting.action_item.set_selected_button(clamped)
+      self._update_toggles()
     if self._toggle_defs[param][3]:
       self._params.put_bool("OnroadCycleRequested", True)
 
   def _set_longitudinal_personality(self, button_index: int):
+    if self._params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and button_index >= STOCK_E2E_PERSONALITY_MAX:
+      button_index = STOCK_E2E_PERSONALITY_MAX - 1
+      self._long_personality_setting.action_item.set_selected_button(button_index)
     self._params.put("LongitudinalPersonality", button_index)

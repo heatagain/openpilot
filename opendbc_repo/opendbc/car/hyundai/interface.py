@@ -15,6 +15,7 @@ from opendbc.car.hyundai.values import PEDAL_INTERCEPTOR_PARAMS, get_pedal_inter
 from opendbc.car.pedal_interceptor import PEDAL_INTERCEPTOR_SENSOR_ADDR, PEDAL_INTERCEPTOR_BUS
 
 from openpilot.common.params import Params
+from openpilot.selfdrive.controls.lib.stock_e2e import STOCK_E2E_PERSONALITY_MAX, is_stock_e2e_longitudinal
 
 ButtonType = structs.CarState.ButtonEvent.Type
 Ecu = structs.CarParams.Ecu
@@ -307,10 +308,13 @@ class CarInterface(CarInterfaceBase):
 
   @staticmethod
   def init(CP, can_recv, can_send):
-
-    Params().put_int('LongitudinalPersonalityMax', 4)
-
     params = Params()
+    if is_stock_e2e_longitudinal(params, CP):
+      params.put_int('LongitudinalPersonalityMax', STOCK_E2E_PERSONALITY_MAX)
+      if params.get_int('LongitudinalPersonality') >= STOCK_E2E_PERSONALITY_MAX:
+        params.put_int('LongitudinalPersonality', STOCK_E2E_PERSONALITY_MAX - 1)
+    else:
+      params.put_int('LongitudinalPersonalityMax', 4)
     bosch_passive = bool(CP.extFlags & HyundaiExtFlags.BOSCH_RADAR) and params.get_int("EnableRadarTracks") > 0
     pedal_interceptor = get_pedal_interceptor_params(CP) is not None
     if CP.openpilotLongitudinalControl and not (CP.flags & HyundaiFlags.CANFD_CAMERA_SCC) and not pedal_interceptor and not bosch_passive:

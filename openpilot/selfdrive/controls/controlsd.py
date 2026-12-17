@@ -27,6 +27,10 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
+from openpilot.selfdrive.controls.lib.stock_e2e import (
+  is_stock_e2e_longitudinal,
+  normalize_stock_e2e_personality_int,
+)
 
 
 from openpilot.common.realtime import DT_CTRL, DT_MDL
@@ -97,6 +101,7 @@ class Controls:
     }
 
     self.LoC = LongControl(self.CP)
+    self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, self.CP)
     self.VM = VehicleModel(self.CP)
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -315,13 +320,20 @@ class Controls:
     CC.cruiseControl.cancel = CS.cruiseState.enabled and (not CC.enabled or not self.CP.pcmCruise)
 
     carrot_man = get_carrot_man(self.sm)
-    desired_kph = CS.vCruiseCluster if carrot_man is None else min(CS.vCruiseCluster, carrot_man.desiredSpeed)
+    desired_kph = (
+      CS.vCruiseCluster if (carrot_man is None or carrot_man.desiredSpeed <= 0)
+      else min(CS.vCruiseCluster, carrot_man.desiredSpeed)
+    )
     setSpeed = float(desired_kph * CV.KPH_TO_MS)
-    speeds = self.sm['longitudinalPlan'].speeds
-    if len(speeds):
-      CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and speeds[-1] > 0.1
-      vCluRatio = CS.vCluRatio if CS.vCluRatio > 0.5 else 1.0
-      setSpeed = speeds[-1] / vCluRatio
+    lp = self.sm['longitudinalPlan']
+    if getattr(self, 'stock_e2e_longitudinal', False):
+      CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and not lp.shouldStop
+    else:
+      speeds = lp.speeds
+      if len(speeds):
+        CC.cruiseControl.resume = CC.enabled and CS.cruiseState.standstill and speeds[-1] > 0.1
+        vCluRatio = CS.vCluRatio if CS.vCluRatio > 0.5 else 1.0
+        setSpeed = speeds[-1] / vCluRatio
 
     hudControl = CC.hudControl
     hudControl.physicalBlinkerHold = self.physical_blinker_hold.read(CS.canValid)
@@ -371,7 +383,9 @@ class Controls:
       hudControl.naviEventSpeed = navi_event_speed
 
     lp = self.sm['longitudinalPlan']
-    if self.CP.pcmCruise:
+    if getattr(self, 'stock_e2e_longitudinal', False):
+      hudControl.setSpeed = float(desired_kph * CV.KPH_TO_MS)
+    elif self.CP.pcmCruise:
       speed_from_pcm = self.params.get_int("SpeedFromPCM")
       if speed_from_pcm == 1: #toyota
         hudControl.setSpeed = float(CS.vCruiseCluster * CV.KPH_TO_MS)
@@ -386,7 +400,11 @@ class Controls:
     hudControl.speedVisible = CC.enabled
     hudControl.lanesVisible = CC.enabled
     hudControl.leadVisible = self.sm['longitudinalPlan'].hasLead
-    hudControl.leadDistanceBars = self.sm['selfdriveState'].personality.raw + 1
+    hudControl.leadDistanceBars = (
+      normalize_stock_e2e_personality_int(self.sm['selfdriveState'].personality) + 1
+      if getattr(self, 'stock_e2e_longitudinal', False)
+      else self.sm['selfdriveState'].personality.raw + 1
+    )
     hudControl.visualAlert = self.sm['selfdriveState'].alertHudVisual
     hudControl.driverMonitoringAlert = driver_monitoring_hud_alert(self.sm)
     # Read only by the Hyundai CAN-FD CCNC cluster (CcncClusterDisplay / CcncTrafficBackground): traffic-light
@@ -402,7 +420,7 @@ class Controls:
     hudControl.leadRelSpeed = leadOne.vRel if leadOne.status else 0
     hudControl.leadRadar = 1 if leadOne.radar else 0
     hudControl.leadDPath = leadOne.dPath
-    hudControl.signalStopObject = signal_stop_object_requested(
+    hudControl.signalStopObject = False if getattr(self, 'stock_e2e_longitudinal', False) else signal_stop_object_requested(
       self.CP, CS, CC, lp, radarState,
       inputs_ready=self.sm.all_checks(['longitudinalPlan', 'radarState']) and
                    0 <= (self.sm.frame - self.sm.recv_frame['longitudinalPlan']) * DT_CTRL <= 0.2 and

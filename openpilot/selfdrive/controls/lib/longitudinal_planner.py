@@ -9,10 +9,22 @@ from openpilot.common.constants import CV
 from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.realtime import DT_MDL
 from openpilot.selfdrive.modeld.constants import ModelConstants
+from openpilot.selfdrive.controls.lib.accel_boost import AccelBoost
+from openpilot.selfdrive.controls.lib.curve_speed import CurveSpeed
 from openpilot.selfdrive.controls.lib.longcontrol import LongCtrlState
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import LongitudinalMpc, N
 from openpilot.selfdrive.controls.lib.longitudinal_mpc_lib.long_mpc import T_IDXS as T_IDXS_MPC
-from openpilot.selfdrive.controls.lib.drive_helpers import CONTROL_N, get_accel_from_plan, is_volkswagen_meb
+from openpilot.selfdrive.controls.lib.drive_helpers import (
+  CONTROL_N,
+  get_accel_from_plan,
+  get_accel_from_plan_stock,
+  is_volkswagen_meb,
+  should_stop,
+)
+from openpilot.selfdrive.controls.lib.stock_e2e import (
+  is_stock_e2e_longitudinal,
+  normalize_stock_e2e_personality,
+)
 from openpilot.selfdrive.controls.lib.cutin_predecel import (
   apply_cutin_predecel_accel_limit,
   get_cutin_predecel_accel_limit,
@@ -42,6 +54,20 @@ CONTROL_N_T_IDX = ModelConstants.T_IDXS[:CONTROL_N]
 ALLOW_THROTTLE_THRESHOLD = 0.5
 MIN_ALLOW_THROTTLE_SPEED = 2.5
 RESET_DECEL_RAMP_TIME = 2.0
+
+# 오픈파일럿 1.0 순정 크루즈 가속도 제한 상수
+STOCK_J_CRUISE_VALS = [1.6, 1.2, 0.8, 0.6]
+STOCK_J_CRUISE_BP = [0., 10.0, 25., 40.]
+STOCK_A_CRUISE_MIN = -0.5
+STOCK_A_FORCE_DECEL_MIN = -1.2
+
+
+def get_cruise_accel(v_cruise, v_ego, a_cruise_prev, a_target_prev, dt, a_min=STOCK_A_CRUISE_MIN):
+  """오픈파일럿 1.0 순정 단순 크루즈 가속도 후보를 계산한다."""
+  target_accel = np.clip(v_cruise - v_ego, a_min, ACCEL_MAX)
+  j_cruise = np.interp(v_ego, STOCK_J_CRUISE_BP, STOCK_J_CRUISE_VALS)
+  target_accel = float(np.clip(target_accel, min(a_cruise_prev, a_target_prev) - j_cruise * dt, a_cruise_prev + j_cruise * dt))
+  return target_accel
 
 
 def get_max_accel(v_ego):
@@ -90,6 +116,10 @@ class LongitudinalPlanner:
     self.v_cruise_kph = 0.0
 
     self.params = Params()
+    self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, CP)
+    self.accel_boost = AccelBoost(dt=dt)
+    self.curve_speed = CurveSpeed(dt=dt)
+    self.a_cruise = init_a
     self.coasting = CruiseCoastingPlan()
     self.coasting_percent = 0
     self.coasting_param_time = 1.0
@@ -164,7 +194,158 @@ class LongitudinalPlanner:
       throttle_prob = 1.0
     return x, v, a, j, throttle_prob
 
+  def _update_stock_e2e(self, sm, carrot):
+    """오픈파일럿 1.0 순정 E2E 종방향 플래너(B안: 과속카메라/내비 상한 속도만 반영)."""
+    v_ego = sm['carState'].vEgo
+    personality = normalize_stock_e2e_personality(sm['selfdriveState'].personality)
+    v_cruise_kph = min(sm['carState'].vCruise, V_CRUISE_MAX)
+
+    # B안: carrotMan의 과속카메라/내비 상한 속도(desiredSpeed)만 v_cruise 상한으로 반영하고,
+    # 횡방향 플래너(LateralPlanner) 호환을 위해 atc_active만 경량 갱신한다.
+    carrot_man = get_carrot_man(sm)
+    if carrot_man is not None:
+      if 0 < carrot_man.desiredSpeed:
+        v_cruise_kph = min(v_cruise_kph, carrot_man.desiredSpeed)
+      active_carrot = carrot_man.activeCarrot
+      x_dist = carrot_man.xDistToTurn
+      carrot.activeCarrot = active_carrot
+      carrot.xDistToTurn = x_dist
+      carrot.atcType = carrot_man.atcType
+      carrot.atc_active = (
+        active_carrot > 1
+        or bool(getattr(carrot_man, "vehicleNaviAtcActive", False))
+        or int(getattr(carrot_man, "xTurnInfo", -1)) > 0
+      ) and 0 < x_dist < 100
+    else:
+      carrot.activeCarrot = 0
+      carrot.xDistToTurn = 0
+      carrot.atcType = ""
+      carrot.atc_active = False
+
+    self.v_cruise_kph = float(v_cruise_kph)
+    v_cruise = v_cruise_kph * CV.KPH_TO_MS
+    vCluRatio = sm['carState'].vCluRatio
+    if vCluRatio > 0.5:
+      self.vCluRatio = vCluRatio
+      v_cruise *= vCluRatio
+
+    a_cruise_min = STOCK_A_CRUISE_MIN
+    if sm['controlsState'].forceDecel:
+      v_cruise = 0.0
+      a_cruise_min = STOCK_A_FORCE_DECEL_MIN
+
+    long_control_off = sm['controlsState'].longControlState == LongCtrlState.off
+    v_cruise_initialized = sm['carState'].vCruise != V_CRUISE_UNSET
+    soft_hold_active = sm['carState'].softHoldActive > 0
+    carrot.soft_hold_active = sm['carState'].softHoldActive
+
+    reset_state = long_control_off if self.CP.openpilotLongitudinalControl else not sm['selfdriveState'].enabled
+    reset_state = reset_state or not v_cruise_initialized or soft_hold_active
+
+    if reset_state:
+      self.v_desired_filter.x = v_ego
+      self.output_a_target = float(np.clip(sm['carState'].aEgo, ACCEL_MIN, ACCEL_MAX))
+      self.a_cruise = self.output_a_target
+      self.mpc.prev_a = np.full(N + 1, self.output_a_target)
+      self.accel_boost.reset()
+      self.curve_speed.reset()
+
+    self.v_desired_filter.x = max(0.0, self.v_desired_filter.update(v_ego))
+    prev_accel_constraint = not (reset_state or sm['carState'].standstill)
+
+    self.mpc.set_weights_stock_e2e(prev_accel_constraint, personality=personality)
+    if self.CP.openpilotLongitudinalControl:
+      self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
+      self.mpc.update_stock_e2e(sm['modelV2'], sm['radarState'], personality=personality)
+    else:
+      self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
+      self.mpc.update_stock_e2e(None, sm['radarState'], personality=personality)
+
+    self.v_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.v_solution)
+    self.a_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC, self.mpc.a_solution)
+    self.j_desired_trajectory = np.interp(CONTROL_N_T_IDX, T_IDXS_MPC[:-1], self.mpc.j_solution)
+
+    fcw_crash_thresh = 15 if self.is_vw_meb else 2
+    meb_suppress = self.is_vw_meb and (sm['carState'].gasPressed or sm['carState'].aEgo > 1.0)
+    self.fcw = (self.mpc.crash_cnt > fcw_crash_thresh and not sm['carState'].standstill and not reset_state
+                and not meb_suppress)
+    if self.fcw:
+      cloudlog.info("FCW triggered")
+
+    a_prev = self.output_a_target
+
+    action_t = self.CP.longitudinalActuatorDelay + DT_MDL
+    output_a_target_mpc = get_accel_from_plan_stock(
+      self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX, action_t=action_t,
+    )
+    output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
+
+    try:
+      roll = float(sm['liveParameters'].roll)
+    except (KeyError, AttributeError):
+      roll = 0.0
+    curve_offset = self.curve_speed.update(sm['modelV2'], roll)
+    output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
+    output_should_stop_e2e = sm['modelV2'].action.shouldStop
+
+    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt, a_cruise_min)
+    cruise_should_stop = should_stop(v_ego, self.a_cruise)
+
+    output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+
+    candidates = [
+      (output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
+      (self.a_cruise, 'cruise', cruise_should_stop),
+      (output_a_target_e2e, 'e2e', output_should_stop_e2e),
+    ]
+
+    output_a_target, self.mpc.source, _ = min(candidates, key=lambda c: c[0])
+    self.output_should_stop = any(stop for _, _, stop in candidates)
+    self.output_a_target = float(np.clip(output_a_target, ACCEL_MIN, ACCEL_MAX))
+
+    # 소프트홀드 중에는 E2E가 출발 신호를 내더라도 정지 상태를 안전하게 유지한다.
+    if soft_hold_active:
+      self.output_should_stop = True
+      self.output_a_target = min(self.output_a_target, 0.0)
+
+    self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+
+    # UI 및 하위 로깅 호환 필드 정리
+    self.a_desired = self.output_a_target
+    self.output_a_target_base = float(output_a_target_mpc)
+    self.output_v_target_now = float(self.v_desired_filter.x)
+    self.output_j_target_now = float(self.j_desired_trajectory[0])
+    self.lead_preview = 0.0
+    self.lead_preview_accel = 0.0
+    self.lead_preview_action_time = action_t
+    self.allow_throttle = True
+    self.coasting_target = 0.0
+    self.coasting_percent = 0
+    self.coasting.reset()
+
+    if hasattr(carrot, 'events'):
+      carrot.events.clear()
+    if hasattr(carrot, 'xState'):
+      xstate_cls = type(carrot.xState)
+      if soft_hold_active or self.output_should_stop:
+        carrot.xState = xstate_cls.e2eStopped
+      elif self.mpc.source in ('lead0', 'lead1'):
+        carrot.xState = xstate_cls.lead
+      else:
+        carrot.xState = xstate_cls.e2eCruise
+    if hasattr(carrot, 'trafficState'):
+      carrot.trafficState = type(carrot.trafficState).off
+    carrot.start_decision = None
+    carrot.prepare_control_active = False
+    carrot.signal_green_active = False
+    carrot.signal_detection_suspended = False
+    carrot.signal_observation_color = 0
+    carrot.trafficStopModelLeadOffset = 0.0
+
   def update(self, sm, carrot):
+    if getattr(self, 'stock_e2e_longitudinal', False):
+      self._update_stock_e2e(sm, carrot)
+      return
     self.coasting_param_time += self.dt
     if self.coasting_param_time >= 1.0:
       self.coasting_param_time = 0.0
@@ -535,7 +716,11 @@ class LongitudinalPlanner:
     longitudinalPlan.accels = self.a_desired_trajectory.tolist()
     longitudinalPlan.jerks = self.j_desired_trajectory.tolist()
 
-    longitudinalPlan.hasLead = sm['radarState'].leadOne.status
+    longitudinalPlan.hasLead = (
+      bool(sm['radarState'].leadOne.status or sm['radarState'].leadTwo.status)
+      if getattr(self, 'stock_e2e_longitudinal', False)
+      else sm['radarState'].leadOne.status
+    )
     longitudinalPlan.longitudinalPlanSource = self.mpc.source
     longitudinalPlan.fcw = self.fcw
 

@@ -31,6 +31,7 @@ from openpilot.selfdrive.car.voice_indicator import NativeVoiceIndicator, native
 from openpilot.selfdrive.car.tesla_lane_signals import TeslaLaneSignals
 from openpilot.selfdrive.car.hyundai_kick import KickOutput
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate
+from openpilot.selfdrive.controls.lib.stock_e2e import is_stock_e2e_longitudinal
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
 from openpilot.selfdrive.carrot.xiaoge.xiaoge_vision import (
   XiaogeVisionResult,
@@ -186,7 +187,8 @@ class Car:
     self.v_cruise_helper = VCruiseCarrot(self.CP) #VCruiseHelper(self.CP)
 
     self.is_metric = self.params.get_bool("IsMetric")
-    self.experimental_mode = self.params.get_bool("ExperimentalMode")
+    self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, self.CP)
+    self.experimental_mode = True if self.stock_e2e_longitudinal else self.params.get_bool("ExperimentalMode")
 
     #self.t1 = time.monotonic()
     #self.t2 = self.t1
@@ -572,7 +574,7 @@ class Car:
   def params_thread(self, evt):
     while not evt.is_set():
       self.is_metric = self.params.get_bool("IsMetric")
-      self.experimental_mode = self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl
+      self.experimental_mode = True if self.stock_e2e_longitudinal else (self.params.get_bool("ExperimentalMode") and self.CP.openpilotLongitudinalControl)
       time.sleep(0.1)
 
   def card_thread(self):

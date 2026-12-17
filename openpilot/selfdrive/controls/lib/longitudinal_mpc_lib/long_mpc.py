@@ -5,12 +5,13 @@ import math
 import struct
 import numpy as np
 from openpilot.cereal import log
-from opendbc.car.interfaces import ACCEL_MIN
+from opendbc.car.interfaces import ACCEL_MIN, ACCEL_MAX
 from openpilot.common.realtime import DT_MDL
 from openpilot.common.swaglog import cloudlog
 # WARNING: imports outside of constants will not trigger a rebuild
-from openpilot.selfdrive.modeld.constants import index_function
+from openpilot.selfdrive.modeld.constants import index_function, ModelConstants
 from openpilot.selfdrive.controls.radar_constants import LEAD_ACCEL_TAU
+from openpilot.selfdrive.controls.lib.stock_e2e import normalize_stock_e2e_personality
 from openpilot.selfdrive.carrot.traffic_stop import get_traffic_stop_distance_adjust, get_traffic_stop_obstacle_distance
 from openpilot.selfdrive.controls.lib.longitudinal_preview import LEAD_ACCEL_MIN_TRACK_FRAMES, LeadAccelResponseState, get_lead_accel_mpc_request
 from openpilot.selfdrive.controls.lib.longitudinal_cutout import cutout_obstacle_relief
@@ -66,6 +67,36 @@ T_DIFFS = np.diff(T_IDXS, prepend=[0.])
 A_CHANGE_FACTORS = tuple(np.interp(t, [0.0, 1.0, 2.0], [1.0, 1.0, 0.0]) for t in T_IDXS[:N])
 COMFORT_BRAKE = 2.5
 STOP_DISTANCE = 6.0
+
+# 오픈파일럿 1.0 순정 E2E 선행차 전용 MPC 상수
+STOCK_X_EGO_OBSTACLE_COST = 3.0
+STOCK_J_EGO_COST = 5.0
+STOCK_LEAD_DANGER_FACTOR = 0.75
+STOCK_COMFORT_BRAKE = 2.5
+STOCK_STOP_DISTANCE = 6.0
+MIN_X_LEAD_FACTOR = 0.5
+RADAR_RESIDUAL_DECAY_T = 2.0
+RADAR_RESIDUAL_W = np.exp(-T_IDXS / RADAR_RESIDUAL_DECAY_T)
+CLIP_MODEL_LEAD_ACCEL = 2.0
+LEAD_FALLBACK_RANGE = [2.5, 3.5]
+
+
+def get_jerk_factor_stock(personality=log.LongitudinalPersonality.standard):
+  p = normalize_stock_e2e_personality(personality)
+  if p == log.LongitudinalPersonality.aggressive:
+    return 0.5
+  return 1.0
+
+
+def get_T_FOLLOW_stock(personality=log.LongitudinalPersonality.standard):
+  p = normalize_stock_e2e_personality(personality)
+  if p == log.LongitudinalPersonality.aggressive:
+    return 1.25
+  return 1.45
+
+
+def get_stopped_equivalence_factor_stock(v_lead, brake=STOCK_COMFORT_BRAKE):
+  return (v_lead**2) / (2 * brake)
 
 def get_jerk_factor(personality=log.LongitudinalPersonality.standard):
   if personality==log.LongitudinalPersonality.moreRelaxed:
@@ -235,7 +266,7 @@ def gen_long_ocp():
 
   # More iterations take too much time and less lead to inaccurate convergence in
   # some situations. Ideally we would run just 1 iteration to ensure fixed runtime.
-  ocp.solver_options.qp_solver_iter_max = 10
+  ocp.solver_options.qp_solver_iter_max = 20
   ocp.solver_options.qp_tol = 1e-3
 
   # set prediction horizon
@@ -349,10 +380,26 @@ class LongitudinalMpc:
       a_change_cost = 40.0 if prev_accel_constraint else 0
       cost_weights = [0., 0.1, 0.2, 5.0, a_change_cost, 1.0]
       constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
+    elif self.mode == 'stock_e2e':
+      self.set_weights_stock_e2e(prev_accel_constraint=prev_accel_constraint, personality=personality)
+      return
     else:
       raise NotImplementedError(f'Planner mode {self.mode} not recognized in planner cost set')
     self.a_change_cost = float(a_change_cost)
     self.jerk_cost_factor = float(applied_jerk_cost_factor if self.mode == 'acc' else 1.0)
+    self.set_cost_weights(cost_weights, constraint_cost_weights)
+
+  def set_weights_stock_e2e(self, prev_accel_constraint=True,
+                            personality=log.LongitudinalPersonality.standard):
+    """오픈파일럿 1.0 순정 선행차 전용 MPC 가중치를 적용한다."""
+    self.mode = 'stock_e2e'
+    jerk_factor = get_jerk_factor_stock(personality)
+    a_change_cost = A_CHANGE_COST if prev_accel_constraint else 0.0
+    cost_weights = [STOCK_X_EGO_OBSTACLE_COST, X_EGO_COST, V_EGO_COST, A_EGO_COST,
+                    jerk_factor * a_change_cost, jerk_factor * STOCK_J_EGO_COST]
+    constraint_cost_weights = [LIMIT_COST, LIMIT_COST, LIMIT_COST, DANGER_ZONE_COST]
+    self.a_change_cost = float(jerk_factor * a_change_cost)
+    self.jerk_cost_factor = float(jerk_factor)
     self.set_cost_weights(cost_weights, constraint_cost_weights)
 
   def update_predicted_danger_margin(self, lead, lead_obstacle, t_follow, comfort_brake, stop_distance):
@@ -401,6 +448,106 @@ class LongitudinalMpc:
 
     lead_xv = self.extrapolate_lead(x_lead, v_lead, a_lead, a_lead_tau)
     return lead_xv, v_lead
+
+  @staticmethod
+  def integrate_lead(x_lead, v_lead, a_lead_traj):
+    v_lead_traj = np.clip(v_lead + np.cumsum(T_DIFFS * a_lead_traj), 0.0, 1e8)
+    x_lead_traj = x_lead + np.cumsum(T_DIFFS * v_lead_traj)
+    return np.column_stack((x_lead_traj, v_lead_traj))
+
+  def process_lead_stock(self, model_lead, radar_lead):
+    """오픈파일럿 1.0 순정 모델/레이더 리드 가속도 융합 및 급제동 폴백을 계산한다."""
+    v_ego = self.x0[1]
+    lead_present = radar_lead is not None and bool(getattr(radar_lead, 'status', getattr(radar_lead, 'present', False)))
+    if lead_present:
+      x_lead = radar_lead.dRel
+      v_lead = radar_lead.vLead
+      a_lead = radar_lead.aLeadK
+      a_lead_tau = radar_lead.aLeadTau
+      model_prob = radar_lead.modelProb
+    else:
+      x_lead = 50.0
+      v_lead = v_ego + 10.0
+      a_lead = 0.0
+      a_lead_tau = LEAD_ACCEL_TAU
+      model_prob = 0.0
+
+    min_x_lead = MIN_X_LEAD_FACTOR * (v_ego + v_lead) * (v_ego - v_lead) / (-ACCEL_MIN * 2)
+    x_lead = np.clip(x_lead, min_x_lead, 1e8)
+    v_lead = np.clip(v_lead, 0.0, 1e8)
+    a_lead = np.clip(a_lead, -10., 5.)
+
+    a_radar = a_lead * np.exp(-a_lead_tau * (T_IDXS**2) / 2.)
+    radar_xv = self.integrate_lead(x_lead, v_lead, a_radar)
+
+    if model_lead is not None and model_prob > 0.5 and len(model_lead.a) == len(ModelConstants.LEAD_T_IDXS):
+      a_model = np.interp(T_IDXS, ModelConstants.LEAD_T_IDXS, np.clip(model_lead.a, -10., CLIP_MODEL_LEAD_ACCEL))
+      a_lead_traj = np.clip(a_model + (a_lead - a_model[0]) * RADAR_RESIDUAL_W, -10., np.maximum(a_radar, CLIP_MODEL_LEAD_ACCEL))
+      lead_xv = self.integrate_lead(x_lead, v_lead, a_lead_traj)
+
+      x_obs_radar = radar_xv[0, 0] + get_stopped_equivalence_factor_stock(radar_xv[0, 1], brake=max(-ACCEL_MIN, -a_lead))
+      d_hi, d_lo = (STOCK_STOP_DISTANCE + get_stopped_equivalence_factor_stock(v_ego, brake=a) for a in LEAD_FALLBACK_RANGE)
+      w = float(np.interp(x_obs_radar, [d_lo, d_hi + 0.5], [1.0, 0.0]))
+
+      x_obs_fused_comfort = lead_xv[:, 0] + get_stopped_equivalence_factor_stock(lead_xv[:, 1])
+      x_obs_radar_comfort = radar_xv[:, 0] + get_stopped_equivalence_factor_stock(radar_xv[:, 1])
+      pessimistic = np.where((x_obs_radar_comfort < x_obs_fused_comfort)[:, None], radar_xv, lead_xv)
+      lead_xv = (1.0 - w) * lead_xv + w * pessimistic
+      return lead_xv, v_lead
+
+    return radar_xv, v_lead
+
+  def update_stock_e2e(self, modelV2, radarstate, personality=log.LongitudinalPersonality.standard):
+    """오픈파일럿 1.0 순정 선행차 전용 MPC를 실행한다."""
+    self.mode = 'stock_e2e'
+    v_ego = self.x0[1]
+    t_follow = get_T_FOLLOW_stock(personality)
+
+    lead_one_status = bool(getattr(radarstate.leadOne, 'status', getattr(radarstate.leadOne, 'present', False)))
+    lead_two_status = bool(getattr(radarstate.leadTwo, 'status', getattr(radarstate.leadTwo, 'present', False)))
+    self.status = lead_one_status or lead_two_status
+
+    model_leads = modelV2.leadsV3 if (modelV2 is not None and len(modelV2.leadsV3) >= 2) else None
+    lead_xv_0, lead_v_0 = self.process_lead_stock(model_leads[0] if model_leads is not None else None, radarstate.leadOne)
+    lead_xv_1, lead_v_1 = self.process_lead_stock(model_leads[1] if model_leads is not None else None, radarstate.leadTwo)
+
+    lead_0_obstacle = lead_xv_0[:, 0] + get_stopped_equivalence_factor_stock(lead_xv_0[:, 1])
+    lead_1_obstacle = lead_xv_1[:, 0] + get_stopped_equivalence_factor_stock(lead_xv_1[:, 1])
+
+    x_obstacles = np.column_stack([lead_0_obstacle, lead_1_obstacle])
+    self.source = SOURCES[int(np.argmin(x_obstacles[0]))]
+
+    self.yref[:, :] = 0.0
+    for i in range(N):
+      self.solver.set(i, "yref", self.yref[i])
+    self.solver.set(N, "yref", self.yref[N][:COST_E_DIM])
+
+    self.params[:, 0] = ACCEL_MIN
+    self.params[:, 1] = ACCEL_MAX
+    self.params[:, 2] = np.min(x_obstacles, axis=1)
+    self.params[:, 3] = np.copy(self.prev_a)
+    self.params[:, 4] = t_follow
+    self.params[:, 5] = STOCK_LEAD_DANGER_FACTOR
+    self.params[:, 6] = STOCK_COMFORT_BRAKE
+    self.params[:, 7] = STOCK_STOP_DISTANCE
+
+    self.t_follow = float(t_follow)
+    self.lead_danger_factor = STOCK_LEAD_DANGER_FACTOR
+    self.base_desired_distances = np.array([
+      desired_follow_distance(v_ego, lead_v_0, STOCK_COMFORT_BRAKE, STOCK_STOP_DISTANCE, t_follow),
+      desired_follow_distance(v_ego, lead_v_1, STOCK_COMFORT_BRAKE, STOCK_STOP_DISTANCE, t_follow),
+    ])
+    self.desired_distance = float(
+      self.base_desired_distances[1] if (self.source == 'lead1' and lead_two_status)
+      else (self.base_desired_distances[0] if lead_one_status else 0.0)
+    )
+
+    self.run()
+    if (np.any(lead_xv_0[FCW_IDXS, 0] - self.x_sol[FCW_IDXS, 0] < CRASH_DISTANCE) and
+            radarstate.leadOne.modelProb > 0.9):
+      self.crash_cnt += 1
+    else:
+      self.crash_cnt = 0
 
   def set_accel_limits(self, min_a, max_a):
     # TODO this sets a max accel limit, but the minimum limit is only for cruise decel
