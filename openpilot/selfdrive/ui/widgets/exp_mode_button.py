@@ -23,6 +23,7 @@ class ExperimentalModeButton(Widget):
 
     self.chill_pixmap = gui_app.texture("icons/couch.png", self.img_width, self.img_width)
     self.experimental_pixmap = gui_app.texture("icons/experimental_grey.png", self.img_width, self.img_width)
+    self.stock_e2e_pixmap = gui_app.texture("icons/stock_e2e_grey.png", self.img_width, self.img_width)
 
   def _refresh_mode(self):
     has_long = has_stock_e2e_longitudinal_support(ui_state.CP, ui_state.has_longitudinal_control)
@@ -36,6 +37,8 @@ class ExperimentalModeButton(Widget):
   def _get_gradient_colors(self):
     alpha = 0xCC if self.is_pressed else 0xFF
 
+    if self.stock_e2e_mode:
+      return rl.Color(56, 217, 255, alpha), rl.Color(78, 128, 255, alpha)
     if self.experimental_mode:
       return rl.Color(255, 155, 63, alpha), rl.Color(219, 56, 34, alpha)
     else:
@@ -73,6 +76,11 @@ class ExperimentalModeButton(Widget):
     icon_rect = rl.Rectangle(icon_x, icon_y, self.img_width, self.img_width)
 
     # Draw current mode icon
-    current_icon = self.experimental_pixmap if self.experimental_mode else self.chill_pixmap
+    if self.stock_e2e_mode:
+      current_icon = self.stock_e2e_pixmap
+    elif self.experimental_mode:
+      current_icon = self.experimental_pixmap
+    else:
+      current_icon = self.chill_pixmap
     source_rect = rl.Rectangle(0, 0, current_icon.width, current_icon.height)
     rl.draw_texture_pro(current_icon, source_rect, icon_rect, rl.Vector2(0, 0), 0, rl.WHITE)

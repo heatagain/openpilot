@@ -1164,3 +1164,150 @@ def test_mici_toggle_save_order_and_safety_lock_from_production_source():
   assert len(layout._personality_toggle._options) == 3
   assert layout._personality_toggle.value == "relaxed"
   assert restarts == [False, True]
+
+
+def test_stock_e2e_badge_assets_exist_and_valid():
+  repo_root = Path(__file__).resolve().parents[4]
+  assets = (
+    repo_root / "openpilot" / "selfdrive" / "assets" / "icons" / "stock_e2e.png",
+    repo_root / "openpilot" / "selfdrive" / "assets" / "icons" / "stock_e2e_grey.png",
+    repo_root / "openpilot" / "selfdrive" / "assets" / "icons_mici" / "stock_e2e.png",
+  )
+  for asset in assets:
+    assert asset.is_file(), f"missing asset: {asset}"
+    data = asset.read_bytes()
+    assert data[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(data) > 1000
+
+
+def test_stock_e2e_keeps_road_cam_fov_and_preserves_experimental_wide_cam():
+  import ast
+
+  repo_root = Path(__file__).resolve().parents[4]
+  views = (
+    (repo_root / "openpilot" / "selfdrive" / "ui" / "onroad" / "augmented_road_view.py", 10.0, 15.0),
+    (repo_root / "openpilot" / "selfdrive" / "ui" / "mici" / "onroad" / "augmented_road_view.py", 5.0, 10.0),
+  )
+  for path, wide_max, road_min in views:
+    src = path.read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    cls_node = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == "AugmentedRoadView")
+    fn_node = next(n for n in cls_node.body if isinstance(n, ast.FunctionDef) and n.name == "_switch_stream_if_needed")
+
+    ui_state_stub = SimpleNamespace(stock_e2e_longitudinal=True)
+    ns = {
+      "ui_state": ui_state_stub,
+      "ROAD_CAM": "ROAD_CAM",
+      "WIDE_CAM": "WIDE_CAM",
+      "WIDE_CAM_MAX_SPEED": wide_max,
+      "ROAD_CAM_MIN_SPEED": road_min,
+    }
+    exec(compile(ast.Module(body=[fn_node], type_ignores=[]), str(path), "exec"), ns)
+    switch_fn = ns["_switch_stream_if_needed"]
+
+    switched = []
+    view = SimpleNamespace(
+      available_streams=["ROAD_CAM", "WIDE_CAM"],
+      stream_type="ROAD_CAM",
+    )
+    def _switch(target):
+      view.stream_type = target
+      switched.append(target)
+    view.switch_stream = _switch
+
+    sm_low_exp = {
+      "selfdriveState": SimpleNamespace(experimentalMode=True),
+      "carState": SimpleNamespace(vEgo=2.0),
+    }
+
+    # Stock 1.0 E2E ON: experimentalMode=True + 저속이어도 일반 화각(ROAD_CAM) 유지
+    switch_fn(view, sm_low_exp)
+    assert view.stream_type == "ROAD_CAM"
+    assert switched == []
+
+    # Stock 1.0 E2E OFF + 실험모드 ON: 기존처럼 저속에서 광각(WIDE_CAM) 전환 유지
+    ui_state_stub.stock_e2e_longitudinal = False
+    switch_fn(view, sm_low_exp)
+    assert view.stream_type == "WIDE_CAM"
+    assert switched == ["WIDE_CAM"]
+
+    # 광각 상태에서 Stock 1.0 E2E ON이면 즉시 ROAD_CAM 복귀
+    ui_state_stub.stock_e2e_longitudinal = True
+    switch_fn(view, sm_low_exp)
+    assert view.stream_type == "ROAD_CAM"
+    assert switched == ["WIDE_CAM", "ROAD_CAM"]
+
+
+def test_stock_e2e_ui_widgets_use_dedicated_badge():
+  import ast
+
+  repo_root = Path(__file__).resolve().parents[4]
+
+  # 1) Onroad ExpButton: Stock E2E ON -> 전용 배지 텍스처, OFF -> 기존 실험/핸들 아이콘
+  exp_btn_path = repo_root / "openpilot" / "selfdrive" / "ui" / "onroad" / "exp_button.py"
+  exp_tree = ast.parse(exp_btn_path.read_text(encoding="utf-8"))
+  exp_cls = next(n for n in exp_tree.body if isinstance(n, ast.ClassDef) and n.name == "ExpButton")
+  exp_render = next(n for n in exp_cls.body if isinstance(n, ast.FunctionDef) and n.name == "_render")
+
+  drawn_textures = []
+  rl_stub = SimpleNamespace(
+    Rectangle=lambda x, y, w, h: SimpleNamespace(x=x, y=y, width=w, height=h),
+    Vector2=lambda x, y: (x, y),
+    draw_circle=lambda *a, **kw: None,
+    draw_texture_ex=lambda tex, *a, **kw: drawn_textures.append(tex.name),
+  )
+  ui_state_stub = SimpleNamespace(stock_e2e_longitudinal=True)
+  exp_ns = {"rl": rl_stub, "ui_state": ui_state_stub}
+  exec(compile(ast.Module(body=[exp_render], type_ignores=[]), str(exp_btn_path), "exec"), exp_ns)
+
+  btn = SimpleNamespace(
+    _rect=SimpleNamespace(x=0, y=0, width=100, height=100),
+    _white_color=SimpleNamespace(a=255),
+    _black_bg=None,
+    is_pressed=False,
+    _engageable=True,
+    _txt_wheel=SimpleNamespace(name="wheel", width=80, height=80),
+    _txt_exp=SimpleNamespace(name="exp", width=80, height=80),
+    _txt_stock_e2e=SimpleNamespace(name="stock_e2e", width=80, height=80),
+    _held_or_actual_mode=lambda: True,
+  )
+  exp_ns["_render"](btn, btn._rect)
+  ui_state_stub.stock_e2e_longitudinal = False
+  exp_ns["_render"](btn, btn._rect)
+  btn._held_or_actual_mode = lambda: False
+  exp_ns["_render"](btn, btn._rect)
+  assert drawn_textures == ["stock_e2e", "exp", "wheel"]
+
+  # 2) MiciHomeLayout: Stock E2E ON -> 전용 배지만 표시, 실험모드 원자 아이콘 숨김
+  mici_home_path = repo_root / "openpilot" / "selfdrive" / "ui" / "mici" / "layouts" / "home.py"
+  mici_tree = ast.parse(mici_home_path.read_text(encoding="utf-8"))
+  mici_cls = next(n for n in mici_tree.body if isinstance(n, ast.ClassDef) and n.name == "MiciHomeLayout")
+  mici_upd = next(n for n in mici_cls.body if isinstance(n, ast.FunctionDef) and n.name == "_update_params")
+  mici_params = FakeParams({STOCK_E2E_LONGITUDINAL_PARAM: True, "ExperimentalMode": True})
+  mici_ui_state = SimpleNamespace(
+    params=mici_params,
+    CP=SimpleNamespace(openpilotLongitudinalControl=True),
+    has_longitudinal_control=True,
+  )
+  mici_ns = {
+    "ui_state": mici_ui_state,
+    "STOCK_E2E_LONGITUDINAL_PARAM": STOCK_E2E_LONGITUDINAL_PARAM,
+    "has_stock_e2e_longitudinal_support": has_stock_e2e_longitudinal_support,
+  }
+  exec(compile(ast.Module(body=[mici_upd], type_ignores=[]), str(mici_home_path), "exec"), mici_ns)
+  mici_home = SimpleNamespace(_stock_e2e_mode=False, _experimental_mode=False)
+  mici_ns["_update_params"](mici_home)
+  assert mici_home._stock_e2e_mode is True
+  assert mici_home._experimental_mode is False
+
+  mici_params.put_bool(STOCK_E2E_LONGITUDINAL_PARAM, False)
+  mici_ns["_update_params"](mici_home)
+  assert mici_home._stock_e2e_mode is False
+  assert mici_home._experimental_mode is True
+
+  # 3) TogglesLayout & exp_mode_button.py 전용 배지 에셋 참조 확인
+  toggles_src = (repo_root / "openpilot" / "selfdrive" / "ui" / "layouts" / "settings" / "toggles.py").read_text(encoding="utf-8")
+  assert '"stock_e2e.png"' in toggles_src
+  exp_mode_src = (repo_root / "openpilot" / "selfdrive" / "ui" / "widgets" / "exp_mode_button.py").read_text(encoding="utf-8")
+  assert '"icons/stock_e2e_grey.png"' in exp_mode_src
+  assert "self.stock_e2e_pixmap" in exp_mode_src

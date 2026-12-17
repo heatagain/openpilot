@@ -9,6 +9,7 @@ from openpilot.common.filter_simple import FirstOrderFilter
 from openpilot.common.params import Params
 from openpilot.common.swaglog import cloudlog
 from openpilot.common.egpu_recovery_status import read_status as read_egpu_recovery, recovery_badge
+from openpilot.selfdrive.controls.lib.stock_e2e import is_stock_e2e_longitudinal
 from openpilot.selfdrive.modeld.helpers import active_usbgpu_compiled_path, usbgpu_compile_pending
 from openpilot.selfdrive.modeld.big_model import model_cache_dir
 from openpilot.selfdrive.modeld.big_model_status import delivery_badge, read_big_model_status
@@ -99,6 +100,7 @@ class UIState:
     self.panda_type: log.PandaState.PandaType = log.PandaState.PandaType.unknown
     self.personality: log.LongitudinalPersonality = log.LongitudinalPersonality.standard
     self.has_longitudinal_control: bool = False
+    self.stock_e2e_longitudinal: bool = False
     self.CP: car.CarParams | None = None
     self.light_sensor: float = -1.0
     self._param_update_time: float = 0.0
@@ -220,6 +222,7 @@ class UIState:
         self.has_longitudinal_control = self.params.get_bool("AlphaLongitudinalEnabled")
       else:
         self.has_longitudinal_control = self.CP.openpilotLongitudinalControl
+    self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, self.CP)
 
     self.show_debug_ui = self.params.get_int("ShowDebugUI")
     self.show_date_time = self.params.get_int("ShowDateTime")

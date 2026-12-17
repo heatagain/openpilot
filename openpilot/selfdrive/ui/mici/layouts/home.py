@@ -97,12 +97,14 @@ class MiciHomeLayout(Widget):
     self._carrot_web_pressed = False
 
     self._version_text = None
+    self._stock_e2e_mode = False
     self._experimental_mode = False
 
     self._ip_address = "Offline"
 
     self._settings_icon = IconWidget("icons_mici/settings.png", (48, 48), opacity=0.9)
     self._carrot_web_icon = IconWidget("icons/carrot_web.png", (48, 48), opacity=0.9)
+    self._stock_e2e_icon = IconWidget("icons_mici/stock_e2e.png", (48, 48))
     self._experimental_icon = IconWidget("icons_mici/experimental_mode.png", (48, 48))
     self._mic_icon = IconWidget("icons_mici/microphone.png", (32, 46))
 
@@ -110,6 +112,7 @@ class MiciHomeLayout(Widget):
       IconWidget("icons_mici/settings.png", (48, 48), opacity=0.9),
       NetworkIcon(),
       self._carrot_web_icon,
+      self._stock_e2e_icon,
       self._experimental_icon,
       self._mic_icon,
     ], spacing=18)
@@ -128,8 +131,8 @@ class MiciHomeLayout(Widget):
 
   def _update_params(self):
     has_long = has_stock_e2e_longitudinal_support(ui_state.CP, ui_state.has_longitudinal_control)
-    stock_e2e = ui_state.params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and has_long
-    self._experimental_mode = stock_e2e or ui_state.params.get_bool("ExperimentalMode")
+    self._stock_e2e_mode = ui_state.params.get_bool(STOCK_E2E_LONGITUDINAL_PARAM) and has_long
+    self._experimental_mode = (not self._stock_e2e_mode) and ui_state.params.get_bool("ExperimentalMode")
 
   @staticmethod
   def _read_network_address(params_memory) -> str:
@@ -235,6 +238,7 @@ class MiciHomeLayout(Widget):
       self._ip_label.render()
 
     # ***** Center-aligned bottom section icons *****
+    self._stock_e2e_icon.set_visible(self._stock_e2e_mode)
     self._experimental_icon.set_visible(self._experimental_mode)
     self._mic_icon.set_visible(ui_state.recording_audio)
 

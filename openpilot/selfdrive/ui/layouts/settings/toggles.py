@@ -63,7 +63,7 @@ class TogglesLayout(Widget):
       "StockE2ELongitudinal": (
         lambda: tr("Stock 1.0 E2E Longitudinal"),
         DESCRIPTIONS["StockE2ELongitudinal"],
-        "experimental.png",
+        "stock_e2e.png",
         True,
       ),
       "ExperimentalMode": (
