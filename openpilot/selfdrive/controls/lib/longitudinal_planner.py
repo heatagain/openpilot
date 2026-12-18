@@ -32,6 +32,7 @@ from openpilot.selfdrive.controls.lib.cutin_predecel import (
   get_cutin_predecel_accel_limit,
 )
 from openpilot.selfdrive.controls.lib.longitudinal_preview import (
+  DRIVING_MODE_NORMAL,
   apply_preview_target,
   clip_preview_offset,
   get_lead_preview_request,
@@ -120,6 +121,8 @@ class LongitudinalPlanner:
     self.params = Params()
     self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, CP)
     self.stock_e2e_jerk_filter = FirstOrderFilter(0.0, 0.15, self.dt)
+    self.stock_e2e_a_state = float(init_a)
+    self._stock_e2e_preview_track_id = -1
     self.accel_boost = AccelBoost(dt=dt)
     self.curve_speed = CurveSpeed(dt=dt)
     self.a_cruise = init_a
@@ -247,10 +250,14 @@ class LongitudinalPlanner:
 
     if reset_state:
       self.v_desired_filter.x = v_ego
-      self.output_a_target = float(np.clip(sm['carState'].aEgo, STOCK_ACCEL_MIN, STOCK_ACCEL_MAX))
-      self.a_cruise = self.output_a_target
-      self.mpc.prev_a = np.full(N + 1, self.output_a_target)
+      self.stock_e2e_a_state = float(np.clip(sm['carState'].aEgo, STOCK_ACCEL_MIN, STOCK_ACCEL_MAX))
+      self.output_a_target = self.stock_e2e_a_state
+      self.a_cruise = self.stock_e2e_a_state
+      self.mpc.prev_a = np.full(N + 1, self.stock_e2e_a_state)
       self.stock_e2e_jerk_filter.x = 0.0
+      self._stock_e2e_preview_track_id = -1
+      self.lead_preview = 0.0
+      self.lead_preview_accel = 0.0
       self.accel_boost.reset()
       self.curve_speed.reset()
 
@@ -259,7 +266,7 @@ class LongitudinalPlanner:
 
     self.mpc.set_weights_stock_e2e(prev_accel_constraint, personality=personality)
     if self.CP.openpilotLongitudinalControl:
-      self.mpc.set_cur_state(self.v_desired_filter.x, self.output_a_target)
+      self.mpc.set_cur_state(self.v_desired_filter.x, self.stock_e2e_a_state)
       self.mpc.update_stock_e2e(sm['modelV2'], sm['radarState'], personality=personality)
     else:
       self.mpc.set_cur_state(v_ego, sm['carState'].aEgo)
@@ -277,12 +284,75 @@ class LongitudinalPlanner:
       cloudlog.info("FCW triggered")
 
     a_prev = self.output_a_target
+    a_state_prev = self.stock_e2e_a_state
 
     action_t = self.CP.longitudinalActuatorDelay + DT_MDL
-    output_a_target_mpc = get_accel_from_plan_stock(
+    output_a_target_base = get_accel_from_plan_stock(
       self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX, action_t=action_t,
     )
-    output_should_stop_mpc = should_stop(v_ego, output_a_target_mpc)
+
+    # 하이브리드 Phase 1: 유효 레이더 리드 전용 MPC 출력에만 제한된 조기 감속 프리뷰(lead_preview) 적용
+    # - 크루즈/E2E 후보에는 적용하지 않고, 가속 증가나 정지 약화를 금지한다.
+    # - 비프리뷰 상태(stock_e2e_a_state)를 다음 프레임 MPC 초기 상태로 유지해 20Hz 누적 폭주를 차단한다.
+    lead_index = 1 if self.mpc.source == 'lead1' else 0
+    lead = (sm['radarState'].leadOne, sm['radarState'].leadTwo)[lead_index]
+    radar_valid = (
+      (bool(sm.valid['radarState']) if hasattr(sm, 'valid') and 'radarState' in sm.valid else True)
+      and (bool(sm.alive['radarState']) if hasattr(sm, 'alive') and 'radarState' in sm.alive else True)
+      and (bool(sm.seen['radarState']) if hasattr(sm, 'seen') and 'radarState' in sm.seen else True)
+    )
+    lead_track_id = int(getattr(lead, 'radarTrackId', -1))
+    lead_radar_ready = bool(
+      radar_valid
+      and getattr(lead, 'status', False)
+      and getattr(lead, 'radar', False)
+      and lead_track_id >= 0
+    )
+    preview_enabled = bool(
+      self.CP.openpilotLongitudinalControl
+      and radar_valid
+      and self.mpc.status
+      and getattr(self.mpc, 'solution_status', 0) == 0
+      and not reset_state
+      and not sm['carState'].standstill
+      and not sm['carState'].gasPressed
+      and not getattr(sm['carState'], 'brakePressed', False)
+      and not sm['controlsState'].forceDecel
+    )
+    if preview_enabled:
+      preview_request = get_lead_preview_request(
+        DRIVING_MODE_NORMAL,
+        lead_status=lead_radar_ready,
+        a_lead=float(getattr(lead, 'aLeadK', 0.0)),
+        a_ego=float(sm['carState'].aEgo),
+      )
+      if lead_radar_ready:
+        if self._stock_e2e_preview_track_id >= 0 and lead_track_id != self._stock_e2e_preview_track_id:
+          # 리드 레이더 트랙이 교체되면 이전 리드의 프리뷰가 새 리드에 넘치지 않도록 상한을 클램프한다.
+          self.lead_preview = min(self.lead_preview, preview_request.offset_s)
+        self._stock_e2e_preview_track_id = lead_track_id
+      requested_preview = rate_limit_preview(preview_request.offset_s, self.lead_preview)
+      self.lead_preview = clip_preview_offset(action_t, requested_preview)
+      self.lead_preview_accel = preview_request.lead_accel_signal
+      self.lead_preview_action_time = action_t + self.lead_preview
+    else:
+      self.lead_preview = 0.0
+      self.lead_preview_accel = 0.0
+      self.lead_preview_action_time = action_t
+      self._stock_e2e_preview_track_id = -1
+
+    if preview_enabled and self.lead_preview > 0.0:
+      output_a_target_preview = get_accel_from_plan_stock(
+        self.v_desired_trajectory, self.a_desired_trajectory, CONTROL_N_T_IDX,
+        action_t=self.lead_preview_action_time,
+      )
+      output_a_target_mpc = apply_preview_target(
+        output_a_target_base, output_a_target_preview, DRIVING_MODE_NORMAL,
+      )
+    else:
+      output_a_target_mpc = output_a_target_base
+
+    output_should_stop_mpc = should_stop(v_ego, output_a_target_base) or should_stop(v_ego, output_a_target_mpc)
 
     try:
       roll = float(sm['liveParameters'].roll)
@@ -292,10 +362,13 @@ class LongitudinalPlanner:
     output_a_target_e2e = sm['modelV2'].action.desiredAcceleration + curve_offset
     output_should_stop_e2e = sm['modelV2'].action.shouldStop
 
-    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.output_a_target, self.dt, a_cruise_min)
+    self.a_cruise = get_cruise_accel(v_cruise, self.v_desired_filter.x, self.a_cruise, self.stock_e2e_a_state, self.dt, a_cruise_min)
     cruise_should_stop = should_stop(v_ego, self.a_cruise)
 
     output_a_target_e2e = self.accel_boost.update(sm, output_a_target_e2e, curve_offset)
+
+    base_a_target = min(output_a_target_base, self.a_cruise, output_a_target_e2e)
+    self.stock_e2e_a_state = float(np.clip(base_a_target, STOCK_ACCEL_MIN, STOCK_ACCEL_MAX))
 
     candidates = [
       (output_a_target_mpc, self.mpc.source, output_should_stop_mpc),
@@ -311,24 +384,26 @@ class LongitudinalPlanner:
     if soft_hold_active:
       self.output_should_stop = True
       self.output_a_target = min(self.output_a_target, 0.0)
+      self.stock_e2e_a_state = min(self.stock_e2e_a_state, 0.0)
 
-    self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.output_a_target + a_prev) / 2.0
+    self.v_desired_filter.x = self.v_desired_filter.x + self.dt * (self.stock_e2e_a_state + a_state_prev) / 2.0
 
     # UI 및 하위 로깅 호환 필드 정리
     self.a_desired = self.output_a_target
-    self.output_a_target_base = float(output_a_target_mpc)
+    self.output_a_target_base = float(output_a_target_base)
     self.output_v_target_now = float(self.v_desired_filter.x)
     raw_output_jerk = float(np.clip((self.output_a_target - a_prev) / self.dt, -5.0, 5.0))
     if self.mpc.source in ('lead0', 'lead1'):
-      self.output_j_target_now = float(self.j_desired_trajectory[0])
+      j_mpc = float(self.j_desired_trajectory[0])
+      if self.lead_preview > 0.0 and output_a_target_mpc < output_a_target_base:
+        # 프리뷰가 선제 감속을 추가하는 동안 양(+) jerk가 SCC14 JerkUpperLimit로 새지 않게 제한
+        j_mpc = min(j_mpc, 0.0)
+      self.output_j_target_now = j_mpc
       self.stock_e2e_jerk_filter.x = self.output_j_target_now
     else:
       # e2e/cruise가 output_a_target을 지배할 때 리드 전용 MPC의 0 복귀 양(+) jerk가
       # actuators.jerk -> SCC14 JerkUpperLimit로 새어 들어가 감속을 약화시키지 않도록 실제 명령 미분 사용
       self.output_j_target_now = float(self.stock_e2e_jerk_filter.update(raw_output_jerk))
-    self.lead_preview = 0.0
-    self.lead_preview_accel = 0.0
-    self.lead_preview_action_time = action_t
     self.allow_throttle = True
     self.coasting_target = 0.0
     self.coasting_percent = 0

@@ -1351,3 +1351,198 @@ def test_stock_e2e_ui_widgets_use_dedicated_badge():
   exp_mode_src = (repo_root / "openpilot" / "selfdrive" / "ui" / "widgets" / "exp_mode_button.py").read_text(encoding="utf-8")
   assert '"icons/stock_e2e_grey.png"' in exp_mode_src
   assert "self.stock_e2e_pixmap" in exp_mode_src
+
+
+def test_stock_e2e_lead_preview_hybrid_bounds_identity_and_safety(monkeypatch):
+  """하이브리드 Phase 1: Stock 1.0 E2E 리드 전용 MPC lead_preview의 경계·비누적·트랙 교체·안전 리셋 검증."""
+  _install_fake_acados(monkeypatch)
+  import openpilot.selfdrive.controls.lib.longitudinal_planner as lp_mod
+  from openpilot.selfdrive.carrot.carrot_functions import TrafficState, XState
+
+  fake_params = FakeParams({STOCK_E2E_LONGITUDINAL_PARAM: True})
+  monkeypatch.setattr(lp_mod, "Params", lambda: fake_params)
+
+  cp = SimpleNamespace(
+    brand="hyundai",
+    flags=0,
+    openpilotLongitudinalControl=True,
+    longitudinalActuatorDelay=0.5,
+  )
+  planner = lp_mod.LongitudinalPlanner(cp, init_v=25.0, init_a=0.0, dt=DT_MDL)
+
+  # 미래 구간에서 감속이 점점 강해지는 MPC 궤적 모사(a0=-0.4 -> t=2s에서 -2.0)
+  t_mpc = lp_mod.T_IDXS_MPC
+  def make_decel_traj(a0=-0.4, jerk=-0.8):
+    a_sol = np.clip(a0 + jerk * t_mpc, -3.5, 2.0)
+    v_sol = np.maximum(0.0, 25.0 + np.cumsum(np.concatenate(([0.0], 0.5 * (a_sol[:-1] + a_sol[1:]) * np.diff(t_mpc)))))
+    j_sol = np.full(len(t_mpc) - 1, jerk)
+    return v_sol, a_sol, j_sol
+
+  orig_update_stock = planner.mpc.update_stock_e2e
+  traj_state = {
+    "a0": -0.4,
+    "jerk": -0.8,
+    "source": "lead0",
+    "j0_override": None,
+    "use_x0_a": False,
+    "solution_status": 0,
+  }
+
+  def stub_update_stock(modelV2, radarstate, personality=log.LongitudinalPersonality.standard):
+    orig_update_stock(modelV2, radarstate, personality=personality)
+    a0 = float(planner.mpc.x0[2]) if traj_state["use_x0_a"] else traj_state["a0"]
+    v_sol, a_sol, j_sol = make_decel_traj(a0, traj_state["jerk"])
+    planner.mpc.v_solution = v_sol
+    planner.mpc.a_solution = a_sol
+    if traj_state["j0_override"] is not None:
+      j_sol = j_sol.copy()
+      j_sol[0] = traj_state["j0_override"]
+    planner.mpc.j_solution = j_sol
+    planner.mpc.solution_status = traj_state["solution_status"]
+    if traj_state["source"] is not None:
+      planner.mpc.source = traj_state["source"]
+
+  monkeypatch.setattr(planner.mpc, "update_stock_e2e", stub_update_stock)
+
+  now = time.monotonic()
+
+  class FakeSM(dict):
+    def __init__(self, data, radar_valid=True, radar_alive=True):
+      super().__init__(data)
+      self.seen = {k: True for k in data}
+      self.alive = {k: True for k in data}
+      self.valid = {k: True for k in data}
+      self.valid["radarState"] = radar_valid
+      self.alive["radarState"] = radar_alive
+      self.recv_time = {k: now for k in data}
+
+  def make_lead(status=True, radar=True, tid=10, d_rel=35.0, v_lead=22.0, a_lead=-2.0):
+    return SimpleNamespace(
+      status=status, radar=radar, radarTrackId=tid,
+      dRel=d_rel, vLead=v_lead, aLeadK=a_lead, aLeadTau=1.5, modelProb=0.95,
+    )
+
+  def make_sm(*, lead1=None, lead2=None, v_ego=25.0, a_ego=0.0, e2e_a=0.5,
+              gas=False, brake=False, standstill=False, force_decel=False,
+              radar_valid=True, radar_alive=True, long_off=False):
+    l1 = lead1 if lead1 is not None else make_lead()
+    l2 = lead2 if lead2 is not None else make_lead(status=False, radar=False, tid=-1, a_lead=0.0)
+    return FakeSM({
+      "carState": SimpleNamespace(
+        vEgo=v_ego, aEgo=a_ego, vCruise=100.0, vCluRatio=1.0,
+        standstill=standstill, softHoldActive=0, gasPressed=gas, brakePressed=brake,
+      ),
+      "selfdriveState": SimpleNamespace(
+        enabled=not long_off, personality=log.LongitudinalPersonality.standard, experimentalMode=True,
+      ),
+      "controlsState": SimpleNamespace(
+        longControlState=lp_mod.LongCtrlState.off if long_off else lp_mod.LongCtrlState.pid,
+        forceDecel=force_decel,
+      ),
+      "liveParameters": SimpleNamespace(roll=0.0),
+      "radarState": SimpleNamespace(leadOne=l1, leadTwo=l2),
+      "modelV2": SimpleNamespace(
+        position=SimpleNamespace(x=[0.0, 200.0], t=[0.0, 10.0]),
+        velocity=SimpleNamespace(x=[v_ego, v_ego]),
+        orientationRate=SimpleNamespace(z=[0.0, 0.0]),
+        leadsV3=[SimpleNamespace(a=[0.0] * len(ModelConstants.LEAD_T_IDXS)) for _ in range(2)],
+        action=SimpleNamespace(desiredAcceleration=e2e_a, shouldStop=False, desiredVelocity=v_ego),
+      ),
+      "carrotMan": SimpleNamespace(desiredSpeed=250.0, activeCarrot=0, xDistToTurn=0.0, atcType=""),
+    }, radar_valid=radar_valid, radar_alive=radar_alive)
+
+  carrot = SimpleNamespace(events=[], soft_hold_active=0, atc_active=False, xState=XState.cruise, trafficState=TrafficState.off)
+
+  # 1) 비전 전용 리드(radar=False)는 프리뷰를 시작하지 않음
+  planner.update(make_sm(lead1=make_lead(radar=False, tid=-1, a_lead=-2.5)), carrot)
+  assert planner.lead_preview == pytest.approx(0.0)
+  assert planner.output_a_target == pytest.approx(planner.output_a_target_base)
+
+  # 2) 유효 레이더 리드 급감속(aLead=-2.0): 프리뷰가 활성화되어 base보다 조기 감속하되 20프레임 동안 비누적(<= 0.08) 유지
+  #    set_cur_state로 전달되는 mpc.x0[2]에 프리뷰 감속(-0.08)이 되먹임되지 않는지도 함께 검증한다.
+  traj_state["j0_override"] = 0.4  # 양(+) MPC jerk가 있더라도 프리뷰 감속 중에는 <= 0으로 억제돼야 함
+  prev_base = None
+  for _ in range(20):
+    planner.update(make_sm(lead1=make_lead(tid=10, a_lead=-2.0)), carrot)
+    if prev_base is not None:
+      assert planner.mpc.x0[2] == pytest.approx(prev_base)
+    prev_base = planner.output_a_target_base
+  assert planner.lead_preview > 1.0
+  assert planner.lead_preview_action_time == pytest.approx(0.55 + planner.lead_preview)
+  assert planner.output_a_target < planner.output_a_target_base
+  assert (planner.output_a_target_base - planner.output_a_target) <= 0.08 + 1e-6
+  assert planner.stock_e2e_a_state == pytest.approx(planner.output_a_target_base)
+  assert planner.output_j_target_now <= 0.0
+  traj_state["j0_override"] = None
+
+  # 2-b) MPC 초기 가속도 x0[2]에 의존하는 궤적에서도 20프레임 동안 프리뷰가 재귀 누적(폭주)되지 않는지 검증
+  traj_state["use_x0_a"] = True
+  traj_state["jerk"] = -0.1  # 매 스텝 base만 미세하게 내려가는 상황
+  planner.stock_e2e_a_state = -0.4
+  planner.output_a_target = -0.4
+  # 프리뷰 없이 10프레임 돌렸을 때의 기대 base와 비교하기 위해 초기 x0[2] 추적을 검증
+  for _ in range(10):
+    expected_x0 = planner.stock_e2e_a_state
+    planner.update(make_sm(lead1=make_lead(tid=10, a_lead=-2.0)), carrot)
+    assert planner.mpc.x0[2] == pytest.approx(expected_x0)
+    assert (planner.output_a_target_base - planner.output_a_target) <= 0.08 + 1e-6
+  traj_state["use_x0_a"] = False
+  traj_state["jerk"] = -0.8
+
+  # 3) 리드 트랙 교체(tid=10 -> 비감속 새 리드 tid=25): 이전 리드 프리뷰가 즉시 0으로 정리(이월 금지)
+  planner.update(make_sm(lead1=make_lead(tid=25, a_lead=0.0)), carrot)
+  assert planner.lead_preview == pytest.approx(0.0)
+  assert planner.output_a_target == pytest.approx(planner.output_a_target_base)
+
+  # 4) 리드 트랙 교체(tid=25 -> 급감속 끼어들기 tid=33): 감속 리드로 교체 시 즉시 프리뷰 유지/증가
+  for _ in range(10):
+    planner.update(make_sm(lead1=make_lead(tid=25, a_lead=-2.0)), carrot)
+  prev_before_switch = planner.lead_preview
+  assert prev_before_switch > 0.5
+  planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.2)), carrot)
+  assert planner.lead_preview >= prev_before_switch
+
+  # 5) 프리뷰는 절대 가속을 증가시키지 않음 (미래 궤적이 상승하더라도 output_a_target <= base)
+  traj_state["a0"], traj_state["jerk"] = 0.2, 0.8
+  planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0)), carrot)
+  assert planner.output_a_target <= planner.output_a_target_base + 1e-9
+  traj_state["a0"], traj_state["jerk"] = -0.4, -0.8
+
+  # 6) E2E 후보가 더 강한 감속(-2.0)을 원하면 E2E가 그대로 우선(프리뷰가 E2E에 이중 누적되지 않음)
+  planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0), e2e_a=-2.0), carrot)
+  assert planner.mpc.source == "e2e"
+  assert planner.output_a_target == pytest.approx(-2.0)
+
+  # 7) 데이터 단절(radarState invalid/not alive), MPC 오류, 운전자 개입(gas/brake), 정차(standstill), 리드 소실 시 즉시 프리뷰 리셋
+  for bad_kwargs in (
+    {"radar_valid": False},
+    {"radar_alive": False},
+    {"gas": True},
+    {"brake": True},
+    {"standstill": True, "v_ego": 0.0},
+    {"lead1": make_lead(status=False, radar=False, tid=-1, a_lead=0.0)},
+  ):
+    for _ in range(5):
+      planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0)), carrot)
+    assert planner.lead_preview > 0.0
+    planner.update(make_sm(**bad_kwargs), carrot)
+    assert planner.lead_preview == pytest.approx(0.0)
+    assert planner._stock_e2e_preview_track_id == -1
+
+  for _ in range(5):
+    planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0)), carrot)
+  assert planner.lead_preview > 0.0
+  traj_state["solution_status"] = 4
+  planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0)), carrot)
+  assert planner.lead_preview == pytest.approx(0.0)
+  assert planner._stock_e2e_preview_track_id == -1
+  traj_state["solution_status"] = 0
+
+  # 8) leadTwo(source='lead1')가 활성 리드일 때 leadTwo의 radarTrackId와 aLeadK 추적
+  traj_state["source"] = "lead1"
+  l1_far = make_lead(tid=10, d_rel=60.0, a_lead=0.0)
+  l2_near = make_lead(tid=44, d_rel=25.0, a_lead=-2.2)
+  for _ in range(5):
+    planner.update(make_sm(lead1=l1_far, lead2=l2_near), carrot)
+  assert planner.lead_preview > 0.3
+  assert planner._stock_e2e_preview_track_id == 44
