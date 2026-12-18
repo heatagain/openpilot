@@ -198,7 +198,7 @@ class FakeAcadosSolver:
       v = max(0.0, v0 + a * t)
       x = v0 * t + 0.5 * a * t * t
       return np.array([x, v, a])
-    return np.array([0.0])
+    return np.array([float(getattr(self, "fixed_j", 0.0))])
 
 
 def _install_fake_acados(monkeypatch):
@@ -459,17 +459,38 @@ def test_longitudinal_planner_stock_e2e_b_option_and_softhold(monkeypatch):
   carrot.xState = XState.cruise
   carrot.trafficState = TrafficState.off
 
-  # 1) E2E가 가장 낮으면 E2E 채택
+  # 1) E2E가 가장 낮으면 E2E 채택 (리드 없음 -> e2eCruise)
   planner.update(make_sm(v_ego=20.0, v_cruise=100.0, navi_speed=250.0, e2e_a=-0.4, mpc_a=1.5), carrot)
   assert planner.mpc.source == "e2e"
   assert planner.output_a_target < 0.0
+  assert carrot.xState == XState.e2eCruise
 
-  # 2) B안: 과속카메라/내비 상한(60 km/h)이 현재 속도(72 km/h)보다 낮으면 크루즈 상한 감속 적용
+  # 2) B안: 과속카메라/내비 상한(60 km/h)이 현재 속도(72 km/h)보다 낮으면 크루즈 상한 감속 적용 -> xState=cruise
   planner.update(make_sm(v_ego=20.0, v_cruise=100.0, navi_speed=60.0, e2e_a=1.2, mpc_a=1.5, atc_dist=50), carrot)
   assert planner.v_cruise_kph == pytest.approx(60.0)
   assert planner.mpc.source == "cruise"
   assert planner.output_a_target < 0.0
+  assert carrot.xState == XState.cruise
   assert carrot.atc_active is True  # LateralPlanner 호환 유지
+
+  # 2-b) 선행차가 존재할 때는 source가 e2e/cruise여도 xState=lead(흰색 거리 숫자) 유지 & 주행 중 shouldStop은 5 미표시
+  sm_lead = make_sm(v_ego=10.0, v_cruise=100.0, navi_speed=250.0, e2e_a=-1.6, e2e_stop=True, mpc_a=0.5)
+  sm_lead["radarState"].leadOne.status = True
+  planner.mpc.solver.fixed_j = 2.5  # 리드 MPC가 0 복귀 양(+) jerk를 내는 상황(seg4 재현)
+  planner.update(sm_lead, carrot)
+  planner.mpc.solver.fixed_j = 0.0
+  assert planner.mpc.source == "e2e"
+  assert carrot.xState == XState.lead
+  assert planner.output_j_target_now < 0.0  # 리드 MPC의 +2.5가 아닌 실제 감속 미분 반영
+
+  # 2-c) 리드 없는 주행 중 shouldStop=True는 e2eStopped(5)가 아니며, 실제 정차(standstill)일 때만 5
+  sm_moving_stop = make_sm(v_ego=3.0, v_cruise=60.0, navi_speed=250.0, e2e_a=-1.2, e2e_stop=True, mpc_a=1.5)
+  planner.update(sm_moving_stop, carrot)
+  assert carrot.xState != XState.e2eStopped
+  sm_standstill_stop = make_sm(v_ego=0.0, v_cruise=60.0, navi_speed=250.0, e2e_a=-1.2, e2e_stop=True, mpc_a=1.5)
+  sm_standstill_stop["carState"].standstill = True
+  planner.update(sm_standstill_stop, carrot)
+  assert carrot.xState == XState.e2eStopped
 
   # 3) 소프트홀드 중에는 E2E가 강하게 출발하려 해도 shouldStop=True, aTarget <= 0.0으로 잠금
   planner.update(make_sm(v_ego=0.0, v_cruise=60.0, navi_speed=250.0, e2e_a=1.5, e2e_stop=False, mpc_a=1.5, soft_hold=2), carrot)
@@ -552,15 +573,25 @@ def test_hyundai_jerk_stock_e2e_releases_bottleneck():
   actuators_stop = SimpleNamespace(longControlState=car.CarControl.Actuators.LongControlState.stopping, jerk=0.0)
   hud = SimpleNamespace(atcDistance=0)
 
-  # CAN & CAN-FD 모두 순정 JerkUpper=3.0, JerkLower=5.0, ComfortBand=0.0
-  jerk_stock.make_jerk(cp_can, cs, -1.0, actuators_pid, hud)
-  assert jerk_stock.jerk_u == pytest.approx(3.0)
+  # Legacy CAN: 검증된 carrot jerk_u(하한 0.5) & ComfortBand 식 유지 + JerkLowerLimit=5.0 개방
+  jerk_stock.make_jerk(cp_can, cs, -1.5, actuators_pid, hud)
+  assert jerk_stock.jerk_u == pytest.approx(0.5)
+  assert jerk_stock.jerk_l == pytest.approx(5.0)
+  assert jerk_stock.cb_upper == pytest.approx(0.9 + (-1.5) * 0.2)
+  assert jerk_stock.cb_lower == pytest.approx(0.8 + (-1.5) * 0.2)
+
+  # Legacy CAN off 상태: cb=0, jerk_u/l=5.0
+  actuators_off = SimpleNamespace(longControlState=car.CarControl.Actuators.LongControlState.off, jerk=0.0)
+  jerk_stock.make_jerk(cp_can, cs, 0.0, actuators_off, hud)
+  assert jerk_stock.jerk_u == pytest.approx(5.0)
   assert jerk_stock.jerk_l == pytest.approx(5.0)
   assert jerk_stock.cb_upper == 0.0 and jerk_stock.cb_lower == 0.0
 
+  # CAN-FD: 순정 설정 유지 (ComfortBand=0, stopping jerk_u=1.0, jerk_l=5.0)
   jerk_stock.make_jerk(cp_canfd, cs, -1.0, actuators_stop, hud)
   assert jerk_stock.jerk_u == pytest.approx(1.0)
   assert jerk_stock.jerk_l == pytest.approx(5.0)
+  assert jerk_stock.cb_upper == 0.0 and jerk_stock.cb_lower == 0.0
 
   # carrotCruise 감속 개입 비활성
   cc = SimpleNamespace(cruiseControl=SimpleNamespace(override=False))

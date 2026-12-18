@@ -119,6 +119,7 @@ class LongitudinalPlanner:
 
     self.params = Params()
     self.stock_e2e_longitudinal = is_stock_e2e_longitudinal(self.params, CP)
+    self.stock_e2e_jerk_filter = FirstOrderFilter(0.0, 0.15, self.dt)
     self.accel_boost = AccelBoost(dt=dt)
     self.curve_speed = CurveSpeed(dt=dt)
     self.a_cruise = init_a
@@ -249,6 +250,7 @@ class LongitudinalPlanner:
       self.output_a_target = float(np.clip(sm['carState'].aEgo, STOCK_ACCEL_MIN, STOCK_ACCEL_MAX))
       self.a_cruise = self.output_a_target
       self.mpc.prev_a = np.full(N + 1, self.output_a_target)
+      self.stock_e2e_jerk_filter.x = 0.0
       self.accel_boost.reset()
       self.curve_speed.reset()
 
@@ -316,7 +318,14 @@ class LongitudinalPlanner:
     self.a_desired = self.output_a_target
     self.output_a_target_base = float(output_a_target_mpc)
     self.output_v_target_now = float(self.v_desired_filter.x)
-    self.output_j_target_now = float(self.j_desired_trajectory[0])
+    raw_output_jerk = float(np.clip((self.output_a_target - a_prev) / self.dt, -5.0, 5.0))
+    if self.mpc.source in ('lead0', 'lead1'):
+      self.output_j_target_now = float(self.j_desired_trajectory[0])
+      self.stock_e2e_jerk_filter.x = self.output_j_target_now
+    else:
+      # e2e/cruise가 output_a_target을 지배할 때 리드 전용 MPC의 0 복귀 양(+) jerk가
+      # actuators.jerk -> SCC14 JerkUpperLimit로 새어 들어가 감속을 약화시키지 않도록 실제 명령 미분 사용
+      self.output_j_target_now = float(self.stock_e2e_jerk_filter.update(raw_output_jerk))
     self.lead_preview = 0.0
     self.lead_preview_accel = 0.0
     self.lead_preview_action_time = action_t
@@ -329,10 +338,15 @@ class LongitudinalPlanner:
       carrot.events.clear()
     if hasattr(carrot, 'xState'):
       xstate_cls = type(carrot.xState)
-      if soft_hold_active or self.output_should_stop:
+      has_lead = bool(sm['radarState'].leadOne.status or sm['radarState'].leadTwo.status)
+      if soft_hold_active:
         carrot.xState = xstate_cls.e2eStopped
-      elif self.mpc.source in ('lead0', 'lead1'):
+      elif self.mpc.source in ('lead0', 'lead1') or has_lead:
         carrot.xState = xstate_cls.lead
+      elif self.output_should_stop and sm['carState'].standstill:
+        carrot.xState = xstate_cls.e2eStopped
+      elif self.mpc.source == 'cruise':
+        carrot.xState = xstate_cls.cruise
       else:
         carrot.xState = xstate_cls.e2eCruise
     if hasattr(carrot, 'trafficState'):

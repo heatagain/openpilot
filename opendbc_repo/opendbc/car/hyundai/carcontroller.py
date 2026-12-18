@@ -1021,8 +1021,8 @@ class HyundaiJerk:
 
   def make_jerk(self, CP, CS, accel, actuators, hud_control):
     canfd = bool(CP.flags & HyundaiFlags.CANFD)
-    if getattr(self, "stock_e2e_longitudinal", False):
-      # 오픈파일럿 1.0 순정 현대차 CAN/CAN-FD Jerk/ComfortBand 설정 적용
+    if getattr(self, "stock_e2e_longitudinal", False) and canfd:
+      # CAN-FD는 순정 Jerk/ComfortBand(=0) 설정 유지
       self.accel_request_history.clear()
       self.jerk_error_filter.set_all(0.0)
       self.jerk = 0.0
@@ -1030,7 +1030,7 @@ class HyundaiJerk:
       self.cb_lower = 0.0
       if actuators.longControlState == LongCtrlState.off:
         self.jerk_u = 3.0
-        self.jerk_l = 1.0 if canfd else 5.0
+        self.jerk_l = 1.0
       else:
         self.jerk_u = 3.0 if actuators.longControlState == LongCtrlState.pid else 1.0
         self.jerk_l = 5.0
@@ -1081,7 +1081,12 @@ class HyundaiJerk:
         self.cb_upper = self.cb_lower = 0.0
       else:
         self.jerk_u = min(max(self.jerk_u_min, self.jerk * 2.0), jerk_max_u)
-        self.jerk_l = min(max(1.0, -self.jerk * 4.0), jerk_max_l)
+        if getattr(self, "stock_e2e_longitudinal", False):
+          # 실차(legacy CAN)에서 JerkUpperLimit=3.0 / ComfortBand=0 고정 시 ESC 감속 추종률이
+          # 급락하므로 carrot jerk_u(하한 0.5)·ComfortBand 식을 유지하고 JerkLowerLimit만 5.0 개방
+          self.jerk_l = jerk_max_l
+        else:
+          self.jerk_l = min(max(1.0, -self.jerk * 4.0), jerk_max_l)
         self.cb_upper = np.clip(0.9 + accel * 0.2, 0, 1.2)
         self.cb_lower = np.clip(0.8 + accel * 0.2, 0, 1.2)
 
