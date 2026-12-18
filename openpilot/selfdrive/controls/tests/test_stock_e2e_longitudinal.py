@@ -1513,7 +1513,8 @@ def test_stock_e2e_lead_preview_hybrid_bounds_identity_and_safety(monkeypatch):
   assert planner.mpc.source == "e2e"
   assert planner.output_a_target == pytest.approx(-2.0)
 
-  # 7) 데이터 단절(radarState invalid/not alive), MPC 오류, 운전자 개입(gas/brake), 정차(standstill), 리드 소실 시 즉시 프리뷰 리셋
+  # 7) 데이터 단절(radarState invalid/not alive), 레이더->비전 전환(동일 슬롯/동일 ID 레이더 상실/lead1 비전 슬롯 전환),
+  #    MPC 오류, 운전자 개입(gas/brake), 정차(standstill), 리드 소실 시 즉시 프리뷰와 트랙 ID 리셋
   for bad_kwargs in (
     {"radar_valid": False},
     {"radar_alive": False},
@@ -1521,13 +1522,39 @@ def test_stock_e2e_lead_preview_hybrid_bounds_identity_and_safety(monkeypatch):
     {"brake": True},
     {"standstill": True, "v_ego": 0.0},
     {"lead1": make_lead(status=False, radar=False, tid=-1, a_lead=0.0)},
+    {"lead1": make_lead(status=True, radar=False, tid=-1, a_lead=-2.0)},
+    {"lead1": make_lead(status=True, radar=False, tid=33, a_lead=-2.0)},
   ):
     for _ in range(5):
       planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0)), carrot)
     assert planner.lead_preview > 0.0
     planner.update(make_sm(**bad_kwargs), carrot)
     assert planner.lead_preview == pytest.approx(0.0)
+    assert planner.output_a_target == pytest.approx(planner.output_a_target_base)
     assert planner._stock_e2e_preview_track_id == -1
+
+  # 7-b) 활성 슬롯이 lead0(레이더) -> lead1(비전 전용)으로 전환돼도 이전 프리뷰/트랙 ID가 이월되지 않음
+  for _ in range(5):
+    planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0)), carrot)
+  assert planner.lead_preview > 0.0
+  traj_state["source"] = "lead1"
+  planner.update(make_sm(
+    lead1=make_lead(tid=55, d_rel=60.0, a_lead=0.0),
+    lead2=make_lead(status=True, radar=False, tid=-1, d_rel=25.0, a_lead=-2.0),
+  ), carrot)
+  assert planner.lead_preview == pytest.approx(0.0)
+  assert planner.output_a_target == pytest.approx(planner.output_a_target_base)
+  assert planner._stock_e2e_preview_track_id == -1
+  traj_state["source"] = "lead0"
+
+  # 7-c) 동일 유효 레이더 리드(tid=33)가 감속 종료(aLeadK=0)하면 즉시 끊지 않고 rate_limit_preview로 완만 해제
+  for _ in range(10):
+    planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0)), carrot)
+  warm_same_lead = planner.lead_preview
+  assert warm_same_lead > 0.5
+  planner.update(make_sm(lead1=make_lead(tid=33, a_lead=0.0)), carrot)
+  assert 0.0 < planner.lead_preview < warm_same_lead
+  assert planner._stock_e2e_preview_track_id == 33
 
   for _ in range(5):
     planner.update(make_sm(lead1=make_lead(tid=33, a_lead=-2.0)), carrot)

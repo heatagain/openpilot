@@ -310,7 +310,7 @@ class LongitudinalPlanner:
     )
     preview_enabled = bool(
       self.CP.openpilotLongitudinalControl
-      and radar_valid
+      and lead_radar_ready
       and self.mpc.status
       and getattr(self.mpc, 'solution_status', 0) == 0
       and not reset_state
@@ -322,15 +322,14 @@ class LongitudinalPlanner:
     if preview_enabled:
       preview_request = get_lead_preview_request(
         DRIVING_MODE_NORMAL,
-        lead_status=lead_radar_ready,
+        lead_status=True,
         a_lead=float(getattr(lead, 'aLeadK', 0.0)),
         a_ego=float(sm['carState'].aEgo),
       )
-      if lead_radar_ready:
-        if self._stock_e2e_preview_track_id >= 0 and lead_track_id != self._stock_e2e_preview_track_id:
-          # 리드 레이더 트랙이 교체되면 이전 리드의 프리뷰가 새 리드에 넘치지 않도록 상한을 클램프한다.
-          self.lead_preview = min(self.lead_preview, preview_request.offset_s)
-        self._stock_e2e_preview_track_id = lead_track_id
+      if self._stock_e2e_preview_track_id >= 0 and lead_track_id != self._stock_e2e_preview_track_id:
+        # 리드 레이더 트랙이 교체되면 이전 리드의 프리뷰가 새 리드에 넘치지 않도록 상한을 클램프한다.
+        self.lead_preview = min(self.lead_preview, preview_request.offset_s)
+      self._stock_e2e_preview_track_id = lead_track_id
       requested_preview = rate_limit_preview(preview_request.offset_s, self.lead_preview)
       self.lead_preview = clip_preview_offset(action_t, requested_preview)
       self.lead_preview_accel = preview_request.lead_accel_signal
