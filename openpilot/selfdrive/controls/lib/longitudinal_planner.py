@@ -338,10 +338,9 @@ class LongitudinalPlanner:
       carrot.events.clear()
     if hasattr(carrot, 'xState'):
       xstate_cls = type(carrot.xState)
-      has_lead = bool(sm['radarState'].leadOne.status or sm['radarState'].leadTwo.status)
       if soft_hold_active:
         carrot.xState = xstate_cls.e2eStopped
-      elif self.mpc.source in ('lead0', 'lead1') or has_lead:
+      elif self.mpc.source in ('lead0', 'lead1'):
         carrot.xState = xstate_cls.lead
       elif self.output_should_stop and sm['carState'].standstill:
         carrot.xState = xstate_cls.e2eStopped

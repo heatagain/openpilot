@@ -473,15 +473,24 @@ def test_longitudinal_planner_stock_e2e_b_option_and_softhold(monkeypatch):
   assert carrot.xState == XState.cruise
   assert carrot.atc_active is True  # LateralPlanner 호환 유지
 
-  # 2-b) 선행차가 존재할 때는 source가 e2e/cruise여도 xState=lead(흰색 거리 숫자) 유지 & 주행 중 shouldStop은 5 미표시
+  # 2-b) 선행차가 존재하더라도 E2E가 실제 개입(source='e2e')하면 xState=e2eCruise(녹색),
+  #      리드 MPC가 제어(source='lead0')하면 xState=lead(흰색)로 구분 표시
   sm_lead = make_sm(v_ego=10.0, v_cruise=100.0, navi_speed=250.0, e2e_a=-1.6, e2e_stop=True, mpc_a=0.5)
   sm_lead["radarState"].leadOne.status = True
   planner.mpc.solver.fixed_j = 2.5  # 리드 MPC가 0 복귀 양(+) jerk를 내는 상황(seg4 재현)
   planner.update(sm_lead, carrot)
   planner.mpc.solver.fixed_j = 0.0
   assert planner.mpc.source == "e2e"
-  assert carrot.xState == XState.lead
+  assert carrot.xState == XState.e2eCruise
   assert planner.output_j_target_now < 0.0  # 리드 MPC의 +2.5가 아닌 실제 감속 미분 반영
+
+  sm_lead_mpc = make_sm(v_ego=10.0, v_cruise=100.0, navi_speed=250.0, e2e_a=0.8, e2e_stop=False, mpc_a=-1.0)
+  sm_lead_mpc["radarState"].leadOne.status = True
+  sm_lead_mpc["radarState"].leadOne.dRel = 15.0
+  sm_lead_mpc["radarState"].leadOne.vLead = 5.0
+  planner.update(sm_lead_mpc, carrot)
+  assert planner.mpc.source in ("lead0", "lead1")
+  assert carrot.xState == XState.lead
 
   # 2-c) 리드 없는 주행 중 shouldStop=True는 e2eStopped(5)가 아니며, 실제 정차(standstill)일 때만 5
   sm_moving_stop = make_sm(v_ego=3.0, v_cruise=60.0, navi_speed=250.0, e2e_a=-1.2, e2e_stop=True, mpc_a=1.5)
