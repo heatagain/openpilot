@@ -196,11 +196,31 @@ def test_supported_and_mode_gating():
   assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': 0}), cp, ci_ok) == 0
   assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': 1}), cp, ci_ok) == 1
   assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': 2}), cp, ci_ok) == 2
-  assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': 9}), cp, ci_ok) == 2
+  for invalid_mode in (-1, 3, 9):
+    assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': invalid_mode}), cp, ci_ok) == 0
+    assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': invalid_mode}), cp, ci_ok) is False
   assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': 0}), cp, ci_ok) is False
   assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': 1}), cp, ci_ok) is True
   assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': 2}), cp, ci_ok) is True
   assert is_stock10_lateral_enabled(None, cp, ci_ok) is False
+
+  # bool 반환, get_int 예외, get_bool 전용 객체는 모두 OFF(0) 처리
+  raw_bool_params = NS(get_int=lambda _key: True)
+  assert get_stock10_lateral_mode(raw_bool_params, cp, ci_ok) == 0
+  assert is_stock10_lateral_enabled(raw_bool_params, cp, ci_ok) is False
+
+  class BrokenIntParams:
+    def get_int(self, _key):
+      raise RuntimeError("read failed")
+
+    def get_bool(self, _key):
+      return True
+
+  bool_only_params = NS(get_bool=lambda _key: True)
+  assert get_stock10_lateral_mode(BrokenIntParams(), cp, ci_ok) == 0
+  assert is_stock10_lateral_enabled(BrokenIntParams(), cp, ci_ok) is False
+  assert get_stock10_lateral_mode(bool_only_params, cp, ci_ok) == 0
+  assert is_stock10_lateral_enabled(bool_only_params, cp, ci_ok) is False
 
   # NNFF / NNFFLite excluded
   assert is_stock10_lateral_supported(cp, make_linear_ci(use_nnff=True)) is False
@@ -552,18 +572,54 @@ def test_torqued_cache_guard_off_first_boot_and_change(monkeypatch):
     ltp.points = []
     return ltp_evt.to_bytes()
 
-  # (a) Stock10Lateral=0: 캐시와 LiveTorqueSteerMax 모두 건드리지 않음
-  fp_off = FakeParams({
-    'Stock10Lateral': 0,
+  # (a) Stock10Lateral=0 / 범위 밖 값(9) / bool 반환 / get_int 예외: 캐시와 LiveTorqueSteerMax 모두 건드리지 않음
+  for off_mode in (0, 9):
+    fp_off = FakeParams({
+      'Stock10Lateral': off_mode,
+      'CustomSteerMax': 280,
+      'CarParamsPrevRoute': cp.as_builder().to_bytes(),
+      'LiveTorqueParameters': make_cache_evt(),
+    })
+    monkeypatch.setattr(tq_mod, 'Params', lambda fp=fp_off: fp)
+    est_off = tq_mod.TorqueEstimator(cp)
+    assert 'LiveTorqueParameters' in fp_off.store
+    assert 'LiveTorqueSteerMax' not in fp_off.store
+    assert est_off.filtered_params['latAccelFactor'].x == pytest.approx(2.072)
+
+  class RawStock10Params(FakeParams):
+    def get_int(self, key):
+      if key == 'Stock10Lateral':
+        return self.store.get(key, 0)
+      return super().get_int(key)
+
+  fp_bool = RawStock10Params({
+    'Stock10Lateral': True,
     'CustomSteerMax': 280,
     'CarParamsPrevRoute': cp.as_builder().to_bytes(),
     'LiveTorqueParameters': make_cache_evt(),
   })
-  monkeypatch.setattr(tq_mod, 'Params', lambda: fp_off)
-  est_off = tq_mod.TorqueEstimator(cp)
-  assert 'LiveTorqueParameters' in fp_off.store
-  assert 'LiveTorqueSteerMax' not in fp_off.store
-  assert est_off.filtered_params['latAccelFactor'].x == pytest.approx(2.072)
+  monkeypatch.setattr(tq_mod, 'Params', lambda: fp_bool)
+  est_bool = tq_mod.TorqueEstimator(cp)
+  assert 'LiveTorqueParameters' in fp_bool.store
+  assert 'LiveTorqueSteerMax' not in fp_bool.store
+  assert est_bool.filtered_params['latAccelFactor'].x == pytest.approx(2.072)
+
+  class BrokenStock10Params(FakeParams):
+    def get_int(self, key):
+      if key == 'Stock10Lateral':
+        raise RuntimeError("read failed")
+      return super().get_int(key)
+
+  fp_err = BrokenStock10Params({
+    'CustomSteerMax': 280,
+    'CarParamsPrevRoute': cp.as_builder().to_bytes(),
+    'LiveTorqueParameters': make_cache_evt(),
+  })
+  monkeypatch.setattr(tq_mod, 'Params', lambda: fp_err)
+  est_err = tq_mod.TorqueEstimator(cp)
+  assert 'LiveTorqueParameters' in fp_err.store
+  assert 'LiveTorqueSteerMax' not in fp_err.store
+  assert est_err.filtered_params['latAccelFactor'].x == pytest.approx(2.072)
 
   # (b) Stock10Lateral=1 첫 부팅(미기록 / -1): 정상 캐시 보존 + 현재 값 280만 기록
   for saved in (None, -1):

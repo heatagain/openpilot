@@ -112,21 +112,16 @@ def is_stock10_lateral_supported(CP, CI) -> bool:
 
 def get_stock10_lateral_mode(params, CP, CI) -> int:
   """시동 시 1회 Stock10Lateral 모드(0: 꺼짐, 1: 제어기만, 2: 제어기+30↑ LPF 제거)를 조회한다."""
-  if not is_stock10_lateral_supported(CP, CI) or params is None:
+  if not is_stock10_lateral_supported(CP, CI) or params is None or not hasattr(params, "get_int"):
     return 0
   try:
-    if hasattr(params, "get_int"):
-      mode = int(params.get_int(STOCK10_LATERAL_PARAM))
-    elif hasattr(params, "get_bool"):
-      mode = 1 if params.get_bool(STOCK10_LATERAL_PARAM) else 0
-    else:
+    raw = params.get_int(STOCK10_LATERAL_PARAM)
+    if isinstance(raw, bool):
       return 0
+    mode = int(raw)
   except Exception:
-    try:
-      mode = 1 if (hasattr(params, "get_bool") and params.get_bool(STOCK10_LATERAL_PARAM)) else 0
-    except Exception:
-      return 0
-  return max(0, min(2, mode))
+    return 0
+  return mode if mode in (1, 2) else 0
 
 
 def is_stock10_lateral_enabled(params, CP, CI) -> bool:

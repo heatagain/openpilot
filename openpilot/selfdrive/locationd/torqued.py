@@ -98,10 +98,11 @@ class TorqueEstimator(ParameterEstimator):
     params = Params()
     params_cache = params.get("CarParamsPrevRoute")
     torque_cache = params.get("LiveTorqueParameters")
-    # Stock10Lateral ON일 때만 CustomSteerMax 스케일 변경 시 이전 토크 캐시를 무효화한다.
+    # Stock10Lateral이 유효 모드(1, 2)일 때만 CustomSteerMax 스케일 변경 시 이전 토크 캐시를 무효화한다.
     # 첫 부팅(미기록/음수)에는 기존 정상 캐시를 지우지 않고 현재 값만 기록한다.
     try:
-      if int(params.get_int("Stock10Lateral")) > 0:
+      raw_stock10_mode = params.get_int("Stock10Lateral")
+      if not isinstance(raw_stock10_mode, bool) and int(raw_stock10_mode) in (1, 2):
         cur_steer_max = int(params.get_int("CustomSteerMax"))
         raw_saved = params.get("LiveTorqueSteerMax")
         if raw_saved is None or int(raw_saved) < 0:
