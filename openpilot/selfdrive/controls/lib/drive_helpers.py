@@ -100,7 +100,8 @@ def laneless_curvature_smooth_tau(v_ego: float, target_curvature: float, prev_cu
   curv_mag = max(abs(float(target_curvature)), abs(float(prev_curvature)))
   straight_weight = float(np.interp(curv_mag, LANELESS_LOW_SPEED_CURV_BP, [1.0, 0.0]))
   if stock10_lat:
-    return (LANELESS_CURVATURE_SMOOTH_TAU + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU) * speed_weight * straight_weight
+    # 30 km/h 미만 급커브에서도 최소 0.10 s * speed_weight 스무딩을 유지하고 30 km/h에서 0.0으로 연속 수렴
+    return (LANELESS_CURVATURE_SMOOTH_TAU + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU * straight_weight) * speed_weight
   return LANELESS_CURVATURE_SMOOTH_TAU + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU * speed_weight * straight_weight
 
 def clip_curvature(v_ego, prev_curvature, new_curvature, roll):

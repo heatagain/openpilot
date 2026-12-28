@@ -24,7 +24,6 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_observer import BoundaryObserver
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, get_curvature_from_plan
-from openpilot.selfdrive.controls.lib.latcontrol_torque_v1 import resolve_stock10_lat_delay
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.compile_modeld import make_input_queues, WARP_INPUTS, POLICY_INPUTS
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -431,10 +430,6 @@ def main(demo=False):
 
 
   frame = 0
-  try:
-    stock10_lat = bool(params.get_bool("Stock10Lateral"))
-  except Exception:
-    stock10_lat = False
   custom_lat_delay = 0.0
   lat_smooth_seconds = LAT_SMOOTH_SECONDS
   vEgoStopping = get_stopping_speed(params)
@@ -575,10 +570,7 @@ def main(demo=False):
           model_output,
           lat_smooth_seconds,
         )
-      if stock10_lat:
-        lat_delay_dynamic = (resolve_stock10_lat_delay(CP, sm["liveDelay"], sm.valid["liveDelay"], custom_lat_delay)
-                             + lat_smooth_seconds_dynamic)
-      elif custom_lat_delay > 0.0:
+      if custom_lat_delay > 0.0:
         lat_delay_dynamic = custom_lat_delay + lat_smooth_seconds_dynamic
       else:
         lat_delay_dynamic = sm["liveDelay"].lateralDelay + lat_smooth_seconds_dynamic

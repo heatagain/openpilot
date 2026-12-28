@@ -110,26 +110,42 @@ def is_stock10_lateral_supported(CP, CI) -> bool:
   return func is CarInterfaceBase.torque_from_lateral_accel_linear
 
 
+def get_stock10_lateral_mode(params, CP, CI) -> int:
+  """시동 시 1회 Stock10Lateral 모드(0: 꺼짐, 1: 제어기만, 2: 제어기+30↑ LPF 제거)를 조회한다."""
+  if not is_stock10_lateral_supported(CP, CI) or params is None:
+    return 0
+  try:
+    if hasattr(params, "get_int"):
+      mode = int(params.get_int(STOCK10_LATERAL_PARAM))
+    elif hasattr(params, "get_bool"):
+      mode = 1 if params.get_bool(STOCK10_LATERAL_PARAM) else 0
+    else:
+      return 0
+  except Exception:
+    try:
+      mode = 1 if (hasattr(params, "get_bool") and params.get_bool(STOCK10_LATERAL_PARAM)) else 0
+    except Exception:
+      return 0
+  return max(0, min(2, mode))
+
+
 def is_stock10_lateral_enabled(params, CP, CI) -> bool:
   """시동 시 1회 토글 상태를 안전하게 조회한다."""
-  if not is_stock10_lateral_supported(CP, CI):
-    return False
-  if params is None or not hasattr(params, "get_bool"):
-    return False
-  try:
-    return bool(params.get_bool(STOCK10_LATERAL_PARAM))
-  except Exception:
-    return False
+  return get_stock10_lateral_mode(params, CP, CI) > 0
 
 
 def resolve_stock10_lat_delay(CP, live_delay_msg, live_delay_valid: bool, custom_delay_s: float) -> float:
-  """modeld와 controlsd가 공유하는 v1.0 모드 조향 지연값 결정 로직."""
+  """v1.0 토크 버퍼용 조향 지연값 결정 로직.
+
+  핸들각 기준 실제 지연은 lagd 학습값(차체 요반응)보다 짧으므로
+  사용자 설정(SteerActuatorDelay > 0)을 우선 사용하고, 0일 때만 liveDelay를 사용한다.
+  """
   ld_val = float(getattr(live_delay_msg, 'lateralDelay', 0.0)) if live_delay_msg is not None else 0.0
   ld_status = getattr(live_delay_msg, 'status', None) if live_delay_msg is not None else None
-  if live_delay_valid and math.isfinite(ld_val) and ld_val > 0.0 and str(ld_status) != 'invalid':
-    delay = ld_val
-  elif custom_delay_s is not None and math.isfinite(custom_delay_s) and custom_delay_s > 0.0:
+  if custom_delay_s is not None and math.isfinite(custom_delay_s) and custom_delay_s > 0.0:
     delay = float(custom_delay_s)
+  elif live_delay_valid and math.isfinite(ld_val) and ld_val > 0.0 and str(ld_status) != 'invalid':
+    delay = ld_val
   else:
     delay = float(CP.steerActuatorDelay) + 0.2
   return float(np.clip(delay, MIN_LAT_DELAY_S, LAT_ACCEL_REQUEST_BUFFER_SECONDS))
