@@ -402,6 +402,8 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
     {"CameraYawTrimDeg", {PERSISTENT, INT, "0"}},
 
     {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
+    {"Stock10Lateral", {PERSISTENT, BOOL, "0"}},
+    {"LiveTorqueSteerMax", {PERSISTENT, INT, "0"}},
     {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},
     {"LateralTorqueFriction", {PERSISTENT, INT, "100"}},
     {"LateralTorqueKpV", {PERSISTENT, INT, "100"}},

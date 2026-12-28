@@ -257,6 +257,7 @@
                   "en": "Torque Coefficients",
                   "zh": "扭矩系数",
                   "params": [
+                    "Stock10Lateral",
                     "NNFF",
                     "LateralTorqueCustom",
                     "LateralTorqueAccelFactor",
@@ -821,6 +822,25 @@
     },
     {
       "group": "조향토크",
+      "name": "Stock10Lateral",
+      "title": "오픈파일럿 1.0 토크 조향",
+      "descr": "선형 토크 제어 차종에서 openpilot 1.0 지연정렬 버퍼·jerk 마찰 보상·속도별 Kp 토크 제어기를 사용함.\nNNFF·각도 제어·비선형 차종은 제외되며, 다음 주행(오프로드 재시작) 시 적용됨.",
+      "related": ["LateralTorqueCustom", "LateralTorqueAccelFactor", "LateralTorqueFriction", "LatSmoothSec"],
+      "egroup": "LAT_TQ",
+      "etitle": "openpilot 1.0 Torque Steering",
+      "edescr": "Uses openpilot 1.0 delay-aligned buffer, jerk friction compensation, and speed-based Kp torque controller on linear torque cars.\nExcludes NNFF, angle control, and non-linear torque cars. Applies on the next drive (offroad restart).",
+      "cgroup": "转向",
+      "ctitle": "openpilot 1.0 扭矩转向",
+      "cdescr": "在线性扭矩控制车型上使用 openpilot 1.0 延迟对齐缓冲、jerk 摩擦补偿和随速 Kp 扭矩控制器。\n不含 NNFF、转角控制和非线性扭矩车型。下次行驶(离线重启)后生效。",
+      "min": 0,
+      "max": 1,
+      "default": 0,
+      "unit": 1,
+      "control": "toggle",
+      "risk": "high"
+    },
+    {
+      "group": "조향토크",
       "name": "NNFF",
       "title": "NNFF 토크 제어",
       "descr": "지원 차량의 조향 토크를 신경망으로 보정함.\n조향각 제어 차량은 제외함. 다음 주행 또는 재부팅 후 적용함.",
@@ -1182,7 +1202,7 @@
       "cgroup": "转向",
       "ctitle": "转向平滑时间(30)",
       "cdescr": "值越大，转向越平顺。",
-      "min": 1,
+      "min": 0,
       "max": 30,
       "default": 13,
       "unit": 1

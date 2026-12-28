@@ -92,12 +92,15 @@ LANELESS_LOW_SPEED_SMOOTH_BP_MS = (3.0, 30.0 / 3.6)  # ~11..30 km/h
 LANELESS_LOW_SPEED_CURV_BP = (0.006, 0.015)          # 1/m (R ~ 167..67 m): full damping straight, 0 on turns
 
 
-def laneless_curvature_smooth_tau(v_ego: float, target_curvature: float, prev_curvature: float) -> float:
+def laneless_curvature_smooth_tau(v_ego: float, target_curvature: float, prev_curvature: float,
+                                  *, stock10_lat: bool = False) -> float:
   speed_weight = float(np.interp(v_ego, LANELESS_LOW_SPEED_SMOOTH_BP_MS, [1.0, 0.0]))
   if speed_weight <= 0.0:
-    return LANELESS_CURVATURE_SMOOTH_TAU
+    return 0.0 if stock10_lat else LANELESS_CURVATURE_SMOOTH_TAU
   curv_mag = max(abs(float(target_curvature)), abs(float(prev_curvature)))
   straight_weight = float(np.interp(curv_mag, LANELESS_LOW_SPEED_CURV_BP, [1.0, 0.0]))
+  if stock10_lat:
+    return (LANELESS_CURVATURE_SMOOTH_TAU + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU) * speed_weight * straight_weight
   return LANELESS_CURVATURE_SMOOTH_TAU + LANELESS_LOW_SPEED_SMOOTH_EXTRA_TAU * speed_weight * straight_weight
 
 def clip_curvature(v_ego, prev_curvature, new_curvature, roll):

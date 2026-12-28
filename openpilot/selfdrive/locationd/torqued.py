@@ -98,6 +98,17 @@ class TorqueEstimator(ParameterEstimator):
     params = Params()
     params_cache = params.get("CarParamsPrevRoute")
     torque_cache = params.get("LiveTorqueParameters")
+    # CustomSteerMax 스케일이 바뀌면 이전 토크 캐시를 무효화한다.
+    try:
+      cur_steer_max = int(params.get_int("CustomSteerMax"))
+      saved_steer_max = int(params.get_int("LiveTorqueSteerMax"))
+      if saved_steer_max != cur_steer_max:
+        torque_cache = None
+        params.remove("LiveTorqueParameters")
+        params.put_int("LiveTorqueSteerMax", cur_steer_max)
+        cloudlog.info(f"cleared torque cache due to CustomSteerMax change: {saved_steer_max} -> {cur_steer_max}")
+    except Exception:
+      pass
     if params_cache is not None and torque_cache is not None:
       try:
         with log.Event.from_bytes(torque_cache) as log_evt:

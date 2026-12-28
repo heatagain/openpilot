@@ -24,6 +24,7 @@ from openpilot.selfdrive.controls.lib.latcontrol import LatControl, MIN_LATERAL_
 from openpilot.selfdrive.controls.lib.latcontrol_pid import LatControlPID
 from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, STEER_ANGLE_SATURATION_THRESHOLD
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
+from openpilot.selfdrive.controls.lib.latcontrol_torque_v1 import LatControlTorqueV1, is_stock10_lateral_enabled
 from openpilot.selfdrive.controls.lib.longcontrol import LongControl
 from openpilot.selfdrive.controls.lib.steer_ratio import resolve_vehicle_model_steer_ratio
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate, lateral_vehicle_parameters
@@ -98,13 +99,15 @@ class Controls:
 
     self.LoC = LongControl(self.CP)
     self.VM = VehicleModel(self.CP)
+    self.stock10_lat = False
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
       self.LaC = LatControlAngle(self.CP, self.CI)
     elif self.CP.lateralTuning.which() == 'pid':
       self.LaC = LatControlPID(self.CP, self.CI)
     elif self.CP.lateralTuning.which() == 'torque':
-      self.LaC = LatControlTorque(self.CP, self.CI)
+      self.stock10_lat = is_stock10_lateral_enabled(self.params, self.CP, self.CI)
+      self.LaC = LatControlTorqueV1(self.CP, self.CI) if self.stock10_lat else LatControlTorque(self.CP, self.CI)
     self.carrot_controls = CarrotControls(self.CP)
 
   def update(self):
@@ -204,6 +207,8 @@ class Controls:
       alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1
       return alpha * val + (1 - alpha) * prev_val
 
+    stock10_lat = bool(getattr(self, "stock10_lat", False))
+    laneless_tau = 0.0
     if not CC.latActive:
       new_desired_curvature = self.curvature
     elif self.is_vw_meb:
@@ -224,7 +229,9 @@ class Controls:
         new_desired_curvature = smooth_value(curvature, self.desired_curvature, lat_smooth_seconds)
     else:
       target_curvature = model_v2.action.desiredCurvature
-      laneless_tau = laneless_curvature_smooth_tau(CS.vEgo, target_curvature, self.desired_curvature)
+      laneless_tau = (laneless_curvature_smooth_tau(CS.vEgo, target_curvature, self.desired_curvature, stock10_lat=True)
+                      if stock10_lat else
+                      laneless_curvature_smooth_tau(CS.vEgo, target_curvature, self.desired_curvature))
       new_desired_curvature = smooth_value(target_curvature, self.desired_curvature, laneless_tau)
 
     self.desired_curvature, curvature_limited = clip_curvature(CS.vEgo, self.desired_curvature, new_desired_curvature, lp.roll)
@@ -262,10 +269,27 @@ class Controls:
 
     # 주의: MEB는 위 곡률 PID가 실제 조향을 만들고, 아래 LaC(LatControlAngle)와 lac_log는
     # 파이프라인 형식 유지를 위한 더미임 (로그의 angleState는 실제 제어 상태가 아님).
-    steer, steeringAngleDeg, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
-                                                       self.steer_limited_by_safety, self.desired_curvature,
-                                                       CC, curvature_limited,
-                                                       model_data=self.sm['modelV2'])
+    if stock10_lat:
+      ld_msg = self.sm['liveDelay']
+      ld_val = float(getattr(ld_msg, 'lateralDelay', 0.0))
+      ld_status = getattr(ld_msg, 'status', None)
+      ld_valid = (bool(getattr(self.sm, 'valid', {}).get('liveDelay', False)) and
+                  math.isfinite(ld_val) and ld_val > 0.0 and str(ld_status) != 'invalid')
+      custom_delay = self.params.get_float("SteerActuatorDelay") * 0.01
+      base_delay = (ld_val if ld_valid else
+                    (custom_delay if (math.isfinite(custom_delay) and custom_delay > 0.0)
+                     else self.CP.steerActuatorDelay + 0.2))
+      lac_lat_delay = max(0.05, min(1.0, base_delay - (0.0 if self.lanefull_mode_enabled else laneless_tau)))
+      steer, steeringAngleDeg, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
+                                                         self.steer_limited_by_safety, self.desired_curvature,
+                                                         CC, curvature_limited,
+                                                         model_data=self.sm['modelV2'],
+                                                         lat_delay=lac_lat_delay)
+    else:
+      steer, steeringAngleDeg, lac_log = self.LaC.update(CC.latActive, CS, self.VM, lp,
+                                                         self.steer_limited_by_safety, self.desired_curvature,
+                                                         CC, curvature_limited,
+                                                         model_data=self.sm['modelV2'])
     actuators.torque = float(steer)
     actuators.steeringAngleDeg = float(steeringAngleDeg)
     # Ensure no NaNs/Infs
@@ -437,7 +461,7 @@ class Controls:
       hudControl.leftLaneDepart = self.sm['driverAssistance'].leftLaneDeparture
       hudControl.rightLaneDepart = self.sm['driverAssistance'].rightLaneDeparture
 
-    if self.sm['selfdriveState'].active:
+    if self.sm['selfdriveState'].active or CC.latActive:
       CO = self.sm['carOutput']
       if self.is_vw_meb:
         # VW MEB: 곡률로 액추에이션하므로 곡률 기반으로 steer_limited 계산 (infiniteCable2 curvatureDEPRECATED 분기와 동일).
@@ -449,6 +473,8 @@ class Controls:
                                               STEER_ANGLE_SATURATION_THRESHOLD
       else:
         self.steer_limited_by_safety = abs(CC.actuators.torque - CO.actuatorsOutput.torque) > 1e-2
+    else:
+      self.steer_limited_by_safety = False
 
     # TODO: both controlsState and carControl valids should be set by
     #       sm.all_checks(), but this creates a circular dependency
