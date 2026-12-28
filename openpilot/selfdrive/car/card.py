@@ -31,6 +31,7 @@ from openpilot.selfdrive.car.voice_indicator import NativeVoiceIndicator, native
 from openpilot.selfdrive.car.tesla_lane_signals import TeslaLaneSignals
 from openpilot.selfdrive.car.hyundai_kick import KickOutput
 from openpilot.selfdrive.controls.lib.lateral_readiness import LateralStartupGate
+from openpilot.selfdrive.controls.lib.latcontrol_torque_v1 import latch_stock10_lateral_mode
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
 from openpilot.selfdrive.carrot.xiaoge.xiaoge_vision import (
   XiaogeVisionResult,
@@ -177,6 +178,7 @@ class Car:
       self.params.put("CarParamsPrevRoute", prev_cp)
 
     # Write CarParams for controls and radard
+    latch_stock10_lateral_mode(self.params, self.CP, self.CI)
     cp_bytes = self.CP.to_bytes()
     self.params.put("CarParams", cp_bytes)
     self.params.put_nonblocking("CarParamsCache", cp_bytes)

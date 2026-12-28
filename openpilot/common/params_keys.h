@@ -403,6 +403,7 @@ inline static std::unordered_map<std::string, ParamKeyAttributes> keys = {
 
     {"LateralTorqueCustom", {PERSISTENT, INT, "0"}},
     {"Stock10Lateral", {PERSISTENT, INT, "0"}},
+    {"Stock10LateralEffective", {CLEAR_ON_MANAGER_START | CLEAR_ON_ONROAD_TRANSITION | CLEAR_ON_OFFROAD_TRANSITION, INT}},
     {"LiveTorqueSteerMax", {PERSISTENT, INT, "-1"}},
     {"LateralTorqueAccelFactor", {PERSISTENT, INT, "2500"}},
     {"LateralTorqueFriction", {PERSISTENT, INT, "100"}},

@@ -129,11 +129,14 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque_v1 import (  # noqa: E40
   INTERP_SPEEDS,
   KP_INTERP,
   LatControlTorqueV1,
+  STOCK10_LATERAL_EFFECTIVE_PARAM,
   Stock10LatPID,
   VERSION,
+  get_effective_stock10_lateral_mode,
   get_stock10_lateral_mode,
   is_stock10_lateral_enabled,
   is_stock10_lateral_supported,
+  latch_stock10_lateral_mode,
   resolve_stock10_lat_delay,
 )
 from openpilot.selfdrive.controls.lib.lateral_readiness import lateral_vehicle_parameters  # noqa: E402
@@ -198,19 +201,21 @@ def test_supported_and_mode_gating():
   assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': 0}), cp, ci_ok) == 0
   assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': 1}), cp, ci_ok) == 1
   assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': 2}), cp, ci_ok) == 2
-  for invalid_mode in (-1, 0, 3, 9, True, 1.0, 2.5, "1", "1junk", "2.5", "bad", b"1"):
+  assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': 3}), cp, ci_ok) == 3
+  for invalid_mode in (-1, 0, 4, 9, True, 1.0, 2.5, "1", "1junk", "2.5", "bad", b"1"):
     assert get_stock10_lateral_mode(FakeParams({'Stock10Lateral': invalid_mode}), cp, ci_ok) == 0
     assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': invalid_mode}), cp, ci_ok) is False
   assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': 0}), cp, ci_ok) is False
   assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': 1}), cp, ci_ok) is True
   assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': 2}), cp, ci_ok) is True
+  assert is_stock10_lateral_enabled(FakeParams({'Stock10Lateral': 3}), cp, ci_ok) is True
   assert is_stock10_lateral_enabled(None, cp, ci_ok) is False
 
   # Stock10Lateral은 get() INT 변환 경로만 사용하며 get_int()를 절대 호출하지 않음
   def _forbid_get_int(_key):
     raise AssertionError("get_int must not be called for Stock10Lateral")
 
-  for valid_mode in (1, 2):
+  for valid_mode in (1, 2, 3):
     strict_params = NS(get=lambda _key, v=valid_mode: v, get_int=_forbid_get_int)
     assert get_stock10_lateral_mode(strict_params, cp, ci_ok) == valid_mode
     assert is_stock10_lateral_enabled(strict_params, cp, ci_ok) is True
@@ -384,6 +389,7 @@ def test_controlsd_state_control_recovers_after_nan_roll(monkeypatch):
     'lateral_vehicle_parameters': lateral_vehicle_parameters,
     'set_lane_change_blinkers': set_lane_change_blinkers,
     'inhibit_faulted_controls': inhibit_faulted_controls,
+    'resolve_stock10_lat_delay': resolve_stock10_lat_delay,
     'cloudlog': NS(error=lambda msg: None),
   }
   exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), ns)
@@ -455,19 +461,93 @@ def test_controlsd_state_control_recovers_after_nan_roll(monkeypatch):
   assert abs(cc_rec.actuators.torque) > 0.01
 
 
+def test_effective_mode_latch_and_card_call_order():
+  cp = make_elantra_cp()
+  ci_ok = make_linear_ci()
+  ci_nnff = make_linear_ci(use_nnff=True)
+
+  # 누락/손상 시 Stock10Lateral로 폴백 금지
+  assert get_effective_stock10_lateral_mode(FakeParams({'Stock10Lateral': 3})) == 0
+  for bad_eff in (None, -1, 0, 4, 9, True, 2.5, "3", "3junk"):
+    store = {'Stock10Lateral': 3}
+    if bad_eff is not None:
+      store[STOCK10_LATERAL_EFFECTIVE_PARAM] = bad_eff
+    assert get_effective_stock10_lateral_mode(FakeParams(store)) == 0
+
+  # get_int 미호출 보장
+  def _forbid_get_int(_key):
+    raise AssertionError("get_int must not be called for Stock10LateralEffective")
+
+  for mode in (1, 2, 3):
+    assert get_effective_stock10_lateral_mode(NS(get=lambda _k, m=mode: m, get_int=_forbid_get_int)) == mode
+
+  # 첫 시동 래치 -> 주행 중 설정 변경 후 card 재시작 시 기존 래치 보존
+  fp = FakeParams({'Stock10Lateral': 3})
+  assert latch_stock10_lateral_mode(fp, cp, ci_ok) == 3
+  assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 3
+  fp.store['Stock10Lateral'] = 0
+  assert latch_stock10_lateral_mode(fp, cp, ci_ok) == 3
+  assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 3
+
+  # 손상된 래치값은 재래치
+  fp_bad = FakeParams({'Stock10Lateral': 2, STOCK10_LATERAL_EFFECTIVE_PARAM: 'bad'})
+  assert latch_stock10_lateral_mode(fp_bad, cp, ci_ok) == 2
+  assert fp_bad.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 2
+
+  # 미지원 차종(NNFF 등)은 항상 0 강제
+  fp_nnff = FakeParams({'Stock10Lateral': 3, STOCK10_LATERAL_EFFECTIVE_PARAM: 3})
+  assert latch_stock10_lateral_mode(fp_nnff, cp, ci_nnff) == 0
+  assert fp_nnff.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
+  assert get_effective_stock10_lateral_mode(fp_nnff, cp, ci_nnff) == 0
+
+  # card.py가 put("CarParams", cp_bytes) 직전에 latch_stock10_lateral_mode 호출 확인
+  card_path = Path(__file__).parents[2] / 'car' / 'card.py'
+  card_tree = ast.parse(card_path.read_text(encoding='utf-8'))
+  car_cls = next(n for n in card_tree.body if isinstance(n, ast.ClassDef) and n.name == 'Car')
+  init_fn = next(n for n in car_cls.body if isinstance(n, ast.FunctionDef) and n.name == '__init__')
+  latch_line = None
+  put_cp_line = None
+  for node in ast.walk(init_fn):
+    if isinstance(node, ast.Call):
+      if isinstance(node.func, ast.Name) and node.func.id == 'latch_stock10_lateral_mode':
+        latch_line = node.lineno
+      if isinstance(node.func, ast.Attribute) and node.func.attr == 'put' and node.args:
+        if isinstance(node.args[0], ast.Constant) and node.args[0].value == 'CarParams':
+          put_cp_line = node.lineno
+  assert latch_line is not None and put_cp_line is not None and latch_line < put_cp_line
+
+
 def test_laneless_smooth_tau_and_resolve_delay():
   # Default (stock10_lat=False, 모드 0/1) unchanged
   assert laneless_curvature_smooth_tau(10.0, 0.0, 0.0) == pytest.approx(0.10)
   assert laneless_curvature_smooth_tau(2.0, 0.0, 0.0) == pytest.approx(0.26)
   assert laneless_curvature_smooth_tau(2.0, 0.02, 0.0) == pytest.approx(0.10)
 
-  # stock10_lat=True (모드 2): 30 km/h 이상 0.0, 11 km/h 이하 직진 0.26, 저속 급커브 0.10 유지
-  assert laneless_curvature_smooth_tau(30.0 / 3.6, 0.0, 0.0, stock10_lat=True) == pytest.approx(0.0)
-  assert laneless_curvature_smooth_tau(15.0, 0.0, 0.0, stock10_lat=True) == pytest.approx(0.0)
-  assert laneless_curvature_smooth_tau(2.0, 0.0, 0.0, stock10_lat=True) == pytest.approx(0.26)
-  assert laneless_curvature_smooth_tau(2.0, 0.02, 0.0, stock10_lat=True) == pytest.approx(0.10)
-  mid = laneless_curvature_smooth_tau(20.0 / 3.6, 0.0, 0.0, stock10_lat=True)
-  assert 0.0 < mid < 0.26
+  # 모드 2: 30 km/h 이상 0.03s, 11 km/h 이하 직진 0.26s, 저속 급커브 0.10s -> 30 km/h 0.03s 연속 수렴
+  assert laneless_curvature_smooth_tau(30.0 / 3.6, 0.0, 0.0, stock10_lat_mode=2) == pytest.approx(0.03)
+  assert laneless_curvature_smooth_tau(15.0, 0.0, 0.0, stock10_lat_mode=2) == pytest.approx(0.03)
+  assert laneless_curvature_smooth_tau(2.0, 0.0, 0.0, stock10_lat_mode=2) == pytest.approx(0.26)
+  assert laneless_curvature_smooth_tau(2.0, 0.02, 0.0, stock10_lat_mode=2) == pytest.approx(0.10)
+  mid = laneless_curvature_smooth_tau(20.0 / 3.6, 0.0, 0.0, stock10_lat_mode=2)
+  assert 0.03 < mid < 0.26
+  mid_curve = laneless_curvature_smooth_tau(20.0 / 3.6, 0.02, 0.0, stock10_lat_mode=2)
+  assert 0.03 < mid_curve < 0.10
+
+  # 기존 keyword 호환 (stock10_lat=True -> mode 2)
+  assert laneless_curvature_smooth_tau(15.0, 0.0, 0.0, stock10_lat=True) == pytest.approx(0.03)
+
+  # 모드 3: 전 속도 0.0s
+  for v in (1.0, 2.0, 20.0 / 3.6, 30.0 / 3.6, 25.0):
+    assert laneless_curvature_smooth_tau(v, 0.0, 0.0, stock10_lat_mode=3) == pytest.approx(0.0)
+    assert laneless_curvature_smooth_tau(v, 0.02, 0.0, stock10_lat_mode=3) == pytest.approx(0.0)
+
+  # clip_curvature 모드 3: 저속에서도 횡가속도 상한 3.0 m/s^2 고정, 기본값은 4.5 m/s^2 유지
+  v = 10.0
+  curv_raw = 0.045  # 4.5 m/s^2 at 10 m/s
+  c_default, lim_default = clip_curvature(v, curv_raw, curv_raw, 0.0)
+  c_full, lim_full = clip_curvature(v, curv_raw, curv_raw, 0.0, stock10_max_lat_accel=True)
+  assert c_default == pytest.approx(0.045) and not lim_default
+  assert c_full == pytest.approx(0.030) and bool(lim_full) is True
 
   # custom_delay > 0 우선, 0일 때 liveDelay, 둘 다 없으면 steerActuatorDelay + 0.2
   cp = make_elantra_cp(delay=0.1)
@@ -476,6 +556,174 @@ def test_laneless_smooth_tau_and_resolve_delay():
   assert resolve_stock10_lat_delay(cp, ld_ok, True, 0.0) == pytest.approx(0.4345)
   ld_bad = NS(lateralDelay=0.4345, status='invalid')
   assert resolve_stock10_lat_delay(cp, ld_bad, True, 0.0) == pytest.approx(0.30)
+
+
+def test_mode3_ignore_custom_params_uses_live_torque(monkeypatch):
+  ctrl, _, fp = make_controller(
+    monkeypatch,
+    params_dict={
+      'LateralTorqueCustom': 1,
+      'LateralTorqueAccelFactor': 2250,
+      'LateralTorqueFriction': 20,
+    },
+    lat_accel_factor=2.220,
+    friction=0.1404,
+  )
+  # ignore_custom_params=True 로 별도 인스턴스 생성
+  import openpilot.selfdrive.controls.lib.latcontrol_torque_v1 as mod
+  monkeypatch.setattr(mod, 'Params', lambda: fp)
+  cp = make_elantra_cp(lat_accel_factor=2.220, friction=0.1404)
+  ctrl3 = LatControlTorqueV1(cp, make_linear_ci(), DT_CTRL, ignore_custom_params=True)
+  assert ctrl3.torque_params.latAccelFactor == pytest.approx(2.220)
+  assert ctrl3.torque_params.friction == pytest.approx(0.1404)
+  assert ctrl3.lateralTorqueCustom == 0
+
+  ctrl3.update_live_torque_params(2.072, -0.118, 0.106)
+  ctrl3._refresh_custom_params()
+  assert ctrl3.torque_params.latAccelFactor == pytest.approx(2.072)
+  assert ctrl3.torque_params.latAccelOffset == pytest.approx(-0.118)
+  assert ctrl3.torque_params.friction == pytest.approx(0.106)
+  # 저장된 사용자 설정은 무변경
+  assert fp.store['LateralTorqueCustom'] == 1
+  assert fp.store['LateralTorqueAccelFactor'] == 2250
+  assert fp.store['LateralTorqueFriction'] == 20
+  # 기본 모드 인스턴스는 여전히 수동 설정 유지
+  assert ctrl.torque_params.latAccelFactor == pytest.approx(2.250)
+
+
+def test_controlsd_mode3_full_pipeline_and_mode01_nonregression(monkeypatch):
+  path = Path(__file__).parents[1] / 'controlsd.py'
+  tree = ast.parse(path.read_text(encoding='utf-8'))
+  cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Controls')
+  names = {'lateral_control_allowed', 'state_control'}
+  nodes = [n for n in tree.body + cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
+  ns = {
+    'math': math, 'np': np, 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
+    'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED,
+    'LaneChangeState': log.LaneChangeState, 'LaneChangeDirection': log.LaneChangeDirection,
+    'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
+    'clip_curvature': clip_curvature, 'get_lag_adjusted_curvature': get_lag_adjusted_curvature,
+    'laneless_curvature_smooth_tau': laneless_curvature_smooth_tau,
+    'resolve_vehicle_model_steer_ratio': resolve_vehicle_model_steer_ratio,
+    'lateral_vehicle_parameters': lateral_vehicle_parameters,
+    'set_lane_change_blinkers': set_lane_change_blinkers,
+    'inhibit_faulted_controls': inhibit_faulted_controls,
+    'resolve_stock10_lat_delay': resolve_stock10_lat_delay,
+    'cloudlog': NS(error=lambda msg: None),
+  }
+  exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), ns)
+
+  def run_mode(mode, live_delay_valid=True, des_curv=0.045, use_lane_lines=True):
+    recorded_delays = []
+    cp = make_elantra_cp(lat_accel_factor=2.220, friction=0.1404, delay=0.1)
+    vm = VehicleModel(cp)
+    fake_lac = NS(
+      reset=lambda: None,
+      update_live_torque_params=lambda *_a: None,
+      update=lambda *_a, **kw: (recorded_delays.append(kw.get('lat_delay')), (0.1, 0.0, log.ControlsState.LateralTorqueState.new_message()))[1],
+    )
+    lat_plan = log.LateralPlan.new_message(useLaneLines=use_lane_lines)
+    lat_plan.curvatures = [0.002] * 17
+    lat_plan.psis = [0.0] * 17
+    lat_plan.distances = np.linspace(0.0, 20.0, 17).tolist()
+    mv2 = log.ModelDataV2.new_message()
+    mv2.action.desiredCurvature = des_curv
+
+    class SM:
+      frame = 1
+      recv_frame = {'longitudinalPlan': 1}
+      valid = {'liveDelay': live_delay_valid, 'liveTorqueParameters': False}
+      data = {
+        'carState': car.CarState.new_message(vEgo=10.0, standstill=False, gearShifter='drive', latEnabled=True),
+        'liveParameters': log.LiveParametersData.new_message(stiffnessFactor=1.0, steerRatio=16.0, angleOffsetDeg=0.0, roll=0.0),
+        'liveTorqueParameters': log.LiveTorqueParametersData.new_message(useParams=False),
+        'liveDelay': NS(lateralDelay=0.4345, status='estimated'),
+        'longitudinalPlan': log.LongitudinalPlan.new_message(),
+        'modelV2': mv2,
+        'lateralPlan': lat_plan,
+        'carrotMan': NS(vTurnSpeed=100),
+        'radarState': log.RadarState.new_message(),
+        'selfdriveState': log.SelfdriveState.new_message(active=True, enabled=True),
+        'onroadEvents': [],
+      }
+
+      def all_checks(self, _s):
+        return False
+
+      def __getitem__(self, k):
+        return self.data[k]
+
+    control = NS(
+      CP=cp, CI=make_linear_ci(), sm=SM(),
+      params=FakeParams({'SteerActuatorDelay': 30, 'SteerRatioRate': 89, 'CustomSR': 140, 'UseLaneLineCurveSpeed': 10, 'LatSmoothSec': 18}),
+      VM=vm, LaC=fake_lac,
+      LoC=NS(reset=lambda: None, update=lambda *a: (0.0, 0.0, 0.0), long_control_state=0),
+      carrot_controls=NS(lat_suspend_control=lambda _cs, lat_active: lat_active),
+      lateral_startup=NS(update=lambda *_a: True),
+      lateral_started=True,
+      is_vw_meb=False,
+      steer_limited_by_safety=False,
+      curvature=0.0,
+      desired_curvature=0.0,
+      stock10_lat_mode=mode,
+      stock10_lat=(mode > 0),
+    )
+    ns['state_control'](control)
+    return control, vm, recorded_delays
+
+  # 모드 3: SteerRatioRate/CustomSR 무시, lanefull 차단, 0.0s 스무딩, 3.0 m/s^2 클램프, liveDelay 사용
+  c3, vm3, d3 = run_mode(3, live_delay_valid=True, des_curv=0.045, use_lane_lines=True)
+  assert vm3.sR == pytest.approx(16.0)
+  assert c3.lanefull_mode_enabled is False
+  assert d3 == [pytest.approx(0.4345)]
+  assert c3.desired_curvature == pytest.approx(0.0005)  # jerk limit from 0.0: 5.0 / 100 * 0.01 = 0.0005
+
+  # 모드 3 liveDelay 무효 시 CP.steerActuatorDelay + 0.2 폴백 (SteerActuatorDelay=30 무시)
+  _, _, d3_fb = run_mode(3, live_delay_valid=False, des_curv=0.045, use_lane_lines=False)
+  assert d3_fb == [pytest.approx(0.30)]
+
+  # 모드 3 횡가속도 3.0 m/s^2 상한 직접 확인 (prev=0.045에서 시작)
+  cp = make_elantra_cp(delay=0.1)
+  vm = VehicleModel(cp)
+  c3_cap, vm3_cap, _ = run_mode(3, live_delay_valid=True, des_curv=0.045, use_lane_lines=False)
+  c3_cap.desired_curvature = 0.045
+  ns['state_control'](c3_cap)
+  assert c3_cap.desired_curvature == pytest.approx(0.030)
+
+  # 모드 0/1 비회귀: CustomSR 적용, lanefull 허용, 모드 1은 SteerActuatorDelay(0.30s) 우선
+  c0, vm0, d0 = run_mode(0, live_delay_valid=True, des_curv=0.045, use_lane_lines=True)
+  assert vm0.sR == pytest.approx(14.0)
+  assert c0.lanefull_mode_enabled is True
+  assert d0 == [None]
+
+  c1, vm1, d1 = run_mode(1, live_delay_valid=True, des_curv=0.045, use_lane_lines=True)
+  assert vm1.sR == pytest.approx(14.0)
+  assert c1.lanefull_mode_enabled is True
+  assert d1 == [pytest.approx(0.30)]
+
+
+def test_modeld_mode3_helpers_and_branches():
+  modeld_path = Path(__file__).parents[2] / 'modeld' / 'modeld.py'
+  source = modeld_path.read_text(encoding='utf-8')
+  tree = ast.parse(source)
+  fn = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'resolve_modeld_stock10_full_delay')
+  ns = {'resolve_stock10_lat_delay': resolve_stock10_lat_delay}
+  exec(compile(ast.Module(body=[fn], type_ignores=[]), str(modeld_path), 'exec'), ns)
+
+  cp = make_elantra_cp(delay=0.1)
+  ld_ok = NS(lateralDelay=0.4345, status='estimated')
+  ld_bad = NS(lateralDelay=0.4345, status='invalid')
+  assert ns['resolve_modeld_stock10_full_delay'](cp, ld_ok, True) == pytest.approx(0.4345)
+  assert ns['resolve_modeld_stock10_full_delay'](cp, ld_bad, True) == pytest.approx(0.30)
+  assert ns['resolve_modeld_stock10_full_delay'](cp, ld_ok, False) == pytest.approx(0.30)
+
+  # modeld.py에 모드 3 시동 1회 래치 읽기, 0.0 스무딩, currentCurvature NaN 방어 리셋, 기존 분기 보존 확인
+  assert 'stock10_lat_mode = 0 if demo else get_effective_stock10_lateral_mode(params)' in source
+  assert 'stock10_lat_full = (stock10_lat_mode == 3)' in source
+  assert 'lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = 0.0, 0.0, 0.0' in source
+  assert 'if math.isfinite(cur_curv):' in source
+  assert 'prev_action.desiredCurvature = cur_curv' in source
+  assert 'get_lat_smooth_seconds_dynamic(' in source
 
 
 def test_controlsd_publish_steer_limited_gated_by_stock10_lat():
@@ -582,15 +830,15 @@ def test_torqued_cache_guard_off_first_boot_and_change(monkeypatch):
     ltp.points = []
     return ltp_evt.to_bytes()
 
-  # (a) Stock10Lateral 미설정(None)/0/범위 밖/비정수/bool/get 예외: 캐시와 LiveTorqueSteerMax 모두 건드리지 않음
-  for off_mode in (None, 0, -1, 3, 9, True, 1.0, "1", "1junk", "2.5", "bad"):
+  # (a) Stock10LateralEffective 미설정(None)/0/범위 밖/비정수/bool/get 예외: 캐시와 LiveTorqueSteerMax 모두 건드리지 않음
+  for off_mode in (None, 0, -1, 4, 9, True, 1.0, "1", "1junk", "2.5", "bad"):
     init_off = {
       'CustomSteerMax': 280,
       'CarParamsPrevRoute': cp.as_builder().to_bytes(),
       'LiveTorqueParameters': make_cache_evt(),
     }
     if off_mode is not None:
-      init_off['Stock10Lateral'] = off_mode
+      init_off[STOCK10_LATERAL_EFFECTIVE_PARAM] = off_mode
     fp_off = FakeParams(init_off)
     monkeypatch.setattr(tq_mod, 'Params', lambda fp=fp_off: fp)
     est_off = tq_mod.TorqueEstimator(cp)
@@ -600,7 +848,7 @@ def test_torqued_cache_guard_off_first_boot_and_change(monkeypatch):
 
   class BrokenStock10Params(FakeParams):
     def get(self, key):
-      if key == 'Stock10Lateral':
+      if key == STOCK10_LATERAL_EFFECTIVE_PARAM:
         raise RuntimeError("read failed")
       return super().get(key)
 
@@ -617,15 +865,15 @@ def test_torqued_cache_guard_off_first_boot_and_change(monkeypatch):
 
   class NoGetIntStock10Params(FakeParams):
     def get_int(self, key):
-      if key == 'Stock10Lateral':
-        raise AssertionError("get_int must not be called for Stock10Lateral")
+      if key in ('Stock10Lateral', STOCK10_LATERAL_EFFECTIVE_PARAM):
+        raise AssertionError("get_int must not be called for Stock10LateralEffective")
       return super().get_int(key)
 
-  # (b) Stock10Lateral=1/2 첫 부팅(미기록 / -1): get_int 미호출 + 정상 캐시 보존 + 현재 값 280만 기록
-  for valid_mode in (1, 2):
+  # (b) Stock10LateralEffective=1/2/3 첫 부팅(미기록 / -1): get_int 미호출 + 정상 캐시 보존 + 현재 값 280만 기록
+  for valid_mode in (1, 2, 3):
     for saved in (None, -1):
       init = {
-        'Stock10Lateral': valid_mode,
+        STOCK10_LATERAL_EFFECTIVE_PARAM: valid_mode,
         'CustomSteerMax': 280,
         'CarParamsPrevRoute': cp.as_builder().to_bytes(),
         'LiveTorqueParameters': make_cache_evt(),
@@ -639,10 +887,10 @@ def test_torqued_cache_guard_off_first_boot_and_change(monkeypatch):
       assert fp_first.store['LiveTorqueSteerMax'] == 280
       assert est_first.filtered_params['latAccelFactor'].x == pytest.approx(2.072)
 
-  # (c) Stock10Lateral=1/2 실제 스케일 변경(280 -> 255): get_int 미호출 + 캐시 삭제 + 255 기록
-  for valid_mode in (1, 2):
+  # (c) Stock10LateralEffective=1/2/3 실제 스케일 변경(280 -> 255): get_int 미호출 + 캐시 삭제 + 255 기록
+  for valid_mode in (1, 2, 3):
     fp_chg = NoGetIntStock10Params({
-      'Stock10Lateral': valid_mode,
+      STOCK10_LATERAL_EFFECTIVE_PARAM: valid_mode,
       'CustomSteerMax': 255,
       'LiveTorqueSteerMax': 280,
       'CarParamsPrevRoute': cp.as_builder().to_bytes(),
@@ -653,3 +901,25 @@ def test_torqued_cache_guard_off_first_boot_and_change(monkeypatch):
     assert 'LiveTorqueParameters' not in fp_chg.store
     assert fp_chg.store['LiveTorqueSteerMax'] == 255
     assert est_chg.filtered_params['latAccelFactor'].x == pytest.approx(2.220)
+
+  # (d) ON(280) -> OFF(255 변경: 캐시 보존 + -2 마커 기록) -> ON(280 또는 255 복귀: 캐시 삭제)
+  for reopen_steer_max in (280, 255):
+    fp_cycle = NoGetIntStock10Params({
+      STOCK10_LATERAL_EFFECTIVE_PARAM: 0,
+      'CustomSteerMax': 255,
+      'LiveTorqueSteerMax': 280,
+      'CarParamsPrevRoute': cp.as_builder().to_bytes(),
+      'LiveTorqueParameters': make_cache_evt(),
+    })
+    monkeypatch.setattr(tq_mod, 'Params', lambda fp=fp_cycle: fp)
+    est_mid_off = tq_mod.TorqueEstimator(cp)
+    assert 'LiveTorqueParameters' in fp_cycle.store
+    assert fp_cycle.store['LiveTorqueSteerMax'] == -2
+    assert est_mid_off.filtered_params['latAccelFactor'].x == pytest.approx(2.072)
+
+    fp_cycle.store[STOCK10_LATERAL_EFFECTIVE_PARAM] = 3
+    fp_cycle.store['CustomSteerMax'] = reopen_steer_max
+    est_reopen = tq_mod.TorqueEstimator(cp)
+    assert 'LiveTorqueParameters' not in fp_cycle.store
+    assert fp_cycle.store['LiveTorqueSteerMax'] == reopen_steer_max
+    assert est_reopen.filtered_params['latAccelFactor'].x == pytest.approx(2.220)

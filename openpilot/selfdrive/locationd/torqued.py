@@ -98,20 +98,27 @@ class TorqueEstimator(ParameterEstimator):
     params = Params()
     params_cache = params.get("CarParamsPrevRoute")
     torque_cache = params.get("LiveTorqueParameters")
-    # Stock10Lateral이 유효 모드(1, 2)일 때만 CustomSteerMax 스케일 변경 시 이전 토크 캐시를 무효화한다.
-    # 첫 부팅(미기록/음수)에는 기존 정상 캐시를 지우지 않고 현재 값만 기록한다.
+    # Stock10LateralEffective가 유효 모드(1, 2, 3)일 때만 CustomSteerMax 스케일 변경 시 이전 토크 캐시를 무효화한다.
+    # 첫 부팅(미기록/-1)에는 기존 정상 캐시를 지우지 않고 현재 값만 기록한다.
+    # ON 이력이 있는 상태에서 OFF 중 CustomSteerMax가 바뀌면 -2 마커만 남겨 다음 ON 시 캐시를 정리한다.
     try:
-      raw_stock10_mode = params.get("Stock10Lateral")
-      if isinstance(raw_stock10_mode, int) and not isinstance(raw_stock10_mode, bool) and raw_stock10_mode in (1, 2):
+      raw_stock10_mode = params.get("Stock10LateralEffective")
+      stock10_active = isinstance(raw_stock10_mode, int) and not isinstance(raw_stock10_mode, bool) and raw_stock10_mode in (1, 2, 3)
+      raw_saved = params.get("LiveTorqueSteerMax")
+      saved_steer_max = None if raw_saved is None else int(raw_saved)
+      if stock10_active:
         cur_steer_max = int(params.get_int("CustomSteerMax"))
-        raw_saved = params.get("LiveTorqueSteerMax")
-        if raw_saved is None or int(raw_saved) < 0:
+        if saved_steer_max is None or saved_steer_max == -1:
           params.put_int("LiveTorqueSteerMax", cur_steer_max)
-        elif int(raw_saved) != cur_steer_max:
+        elif saved_steer_max != cur_steer_max:
           torque_cache = None
           params.remove("LiveTorqueParameters")
           params.put_int("LiveTorqueSteerMax", cur_steer_max)
-          cloudlog.info(f"cleared torque cache due to CustomSteerMax change: {int(raw_saved)} -> {cur_steer_max}")
+          cloudlog.info(f"cleared torque cache due to CustomSteerMax change: {saved_steer_max} -> {cur_steer_max}")
+      elif saved_steer_max is not None and saved_steer_max >= 0:
+        cur_steer_max = int(params.get_int("CustomSteerMax"))
+        if saved_steer_max != cur_steer_max:
+          params.put_int("LiveTorqueSteerMax", -2)
     except Exception:
       pass
     if params_cache is not None and torque_cache is not None:

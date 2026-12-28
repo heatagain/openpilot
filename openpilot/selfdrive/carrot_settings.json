@@ -824,24 +824,24 @@
       "group": "조향토크",
       "name": "Stock10Lateral",
       "title": "오픈파일럿 1.0 토크 조향",
-      "descr": "선형 토크 제어 차종에서 openpilot 1.0 지연정렬 버퍼·jerk 마찰 보상·속도별 Kp 토크 제어기를 사용함.\n0: 꺼짐, 1: 1.0 제어기만(권장), 2: 1.0 제어기 + 30km/h 이상 스무딩 제거.\nNNFF·각도 제어·비선형 차종은 제외되며, 다음 주행(오프로드 재시작) 시 적용됨.",
+      "descr": "선형 토크 제어 차종에서 openpilot 1.0 지연정렬 버퍼·jerk 마찰 보상·속도별 Kp 토크 제어기를 사용함.\n0: 꺼짐, 1: 1.0 제어기만(기존 스무딩 유지), 2: 1.0 제어기 + 30km/h 이상 0.03초 보간 스무딩, 3: 1.0 방식 실험(modeld·controlsd 스무딩 0, 자동 지연/토크/조향비, 레인리스, 3.0m/s² 상한, 저장된 사용자 설정은 보존).\nNNFF·각도 제어·비선형 차종은 제외되며, 다음 주행(오프로드 재시작) 시 적용됨.",
       "related": ["LateralTorqueCustom", "LateralTorqueAccelFactor", "LateralTorqueFriction", "LatSmoothSec"],
       "egroup": "LAT_TQ",
       "etitle": "openpilot 1.0 Torque Steering",
-      "edescr": "Uses openpilot 1.0 delay-aligned buffer, jerk friction compensation, and speed-based Kp torque controller on linear torque cars.\n0: Off, 1: 1.0 controller only (recommended), 2: 1.0 controller + remove 30+ km/h smoothing.\nExcludes NNFF, angle control, and non-linear torque cars. Applies on the next drive (offroad restart).",
+      "edescr": "Uses openpilot 1.0 delay-aligned buffer, jerk friction compensation, and speed-based Kp torque controller on linear torque cars.\n0: Off, 1: 1.0 controller only (keep smoothing), 2: 1.0 controller + 0.03s smoothing at 30+ km/h, 3: 1.0-style experiment (0 smoothing in modeld/controlsd, learned delay/torque/steer ratio, laneless, 3.0 m/s^2 cap; saved user settings are preserved).\nExcludes NNFF, angle control, and non-linear torque cars. Applies on the next drive (offroad restart).",
       "cgroup": "转向",
       "ctitle": "openpilot 1.0 扭矩转向",
-      "cdescr": "在线性扭矩控制车型上使用 openpilot 1.0 延迟对齐缓冲、jerk 摩擦补偿和随速 Kp 扭矩控制器。\n0: 关闭，1: 仅 1.0 控制器(推荐)，2: 1.0 控制器 + 移除 30km/h 以上平滑。\n不含 NNFF、转角控制和非线性扭矩车型。下次行驶(离线重启)后生效。",
+      "cdescr": "在线性扭矩控制车型上使用 openpilot 1.0 延迟对齐缓冲、jerk 摩擦补偿和随速 Kp 扭矩控制器。\n0: 关闭，1: 仅 1.0 控制器(保留平滑)，2: 1.0 控制器 + 30km/h 以上 0.03s 插值平滑，3: 1.0 模式实验(modeld/controlsd 平滑 0、自动延迟/扭矩/转向比、无车道模式、3.0m/s² 上限，保留已存用户设置)。\n不含 NNFF、转角控制和非线性扭矩车型。下次行驶(离线重启)后生效。",
       "min": 0,
-      "max": 2,
+      "max": 3,
       "default": 0,
       "unit": 1,
       "control": "select",
       "risk": "high",
       "options": {
-        "ko": ["꺼짐", "1.0 제어기 (기존 스무딩)", "1.0 제어기 + 30km/h↑ 직결"],
-        "en": ["Off", "1.0 Controller (Keep Smoothing)", "1.0 Controller + No 30+ LPF"],
-        "zh": ["关闭", "1.0 控制器 (保留平滑)", "1.0 控制器 + 30km/h↑ 直连"]
+        "ko": ["꺼짐", "1.0 제어기 (기존 스무딩)", "1.0 제어기 + 0.03초 보간", "1.0 방식 (실험)"],
+        "en": ["Off", "1.0 Controller (Keep Smoothing)", "1.0 Controller + 0.03s Smoothing", "1.0 Style (Experimental)"],
+        "zh": ["关闭", "1.0 控制器 (保留平滑)", "1.0 控制器 + 0.03s 平滑", "1.0 模式 (实验)"]
       }
     },
     {

@@ -18,6 +18,8 @@ from opendbc.car.interfaces import CarInterfaceBase
 from opendbc.car.lateral import apply_center_deadzone
 
 STOCK10_LATERAL_PARAM = "Stock10Lateral"
+STOCK10_LATERAL_EFFECTIVE_PARAM = "Stock10LateralEffective"
+STOCK10_LATERAL_VALID_MODES = (1, 2, 3)
 
 KP = 0.8
 KI = 0.15
@@ -110,17 +112,56 @@ def is_stock10_lateral_supported(CP, CI) -> bool:
   return func is CarInterfaceBase.torque_from_lateral_accel_linear
 
 
+def _parse_strict_int_mode(raw, allowed) -> int | None:
+  if isinstance(raw, int) and not isinstance(raw, bool) and raw in allowed:
+    return int(raw)
+  return None
+
+
 def get_stock10_lateral_mode(params, CP, CI) -> int:
-  """시동 시 1회 Stock10Lateral 모드(0: 꺼짐, 1: 제어기만, 2: 제어기+30↑ LPF 제거)를 조회한다."""
+  """시동 시 1회 Stock10Lateral 모드(0: 꺼짐, 1: 제어기만, 2: 0.03s 보간, 3: 1.0 방식)를 조회한다."""
   if not is_stock10_lateral_supported(CP, CI) or params is None or not hasattr(params, "get"):
     return 0
   try:
     raw = params.get(STOCK10_LATERAL_PARAM)
   except Exception:
     return 0
-  if isinstance(raw, int) and not isinstance(raw, bool) and raw in (1, 2):
-    return int(raw)
-  return 0
+  mode = _parse_strict_int_mode(raw, STOCK10_LATERAL_VALID_MODES)
+  return mode if mode is not None else 0
+
+
+def get_effective_stock10_lateral_mode(params, CP=None, CI=None) -> int:
+  """card가 CarParams 저장 직전에 래치한 주행별 유효 모드만 엄격하게 조회한다(폴백 금지)."""
+  if (CP is not None or CI is not None) and not is_stock10_lateral_supported(CP, CI):
+    return 0
+  if params is None or not hasattr(params, "get"):
+    return 0
+  try:
+    raw = params.get(STOCK10_LATERAL_EFFECTIVE_PARAM)
+  except Exception:
+    return 0
+  mode = _parse_strict_int_mode(raw, STOCK10_LATERAL_VALID_MODES)
+  return mode if mode is not None else 0
+
+
+def latch_stock10_lateral_mode(params, CP, CI) -> int:
+  """주행별 유효 모드를 1회 래치해 modeld·controlsd·torqued가 같은 모드를 보게 한다."""
+  if not is_stock10_lateral_supported(CP, CI):
+    mode = 0
+  else:
+    existing = None
+    if params is not None and hasattr(params, "get"):
+      try:
+        existing = _parse_strict_int_mode(params.get(STOCK10_LATERAL_EFFECTIVE_PARAM), (0, *STOCK10_LATERAL_VALID_MODES))
+      except Exception:
+        existing = None
+    mode = existing if existing is not None else get_stock10_lateral_mode(params, CP, CI)
+  if params is not None and hasattr(params, "put_int"):
+    try:
+      params.put_int(STOCK10_LATERAL_EFFECTIVE_PARAM, mode)
+    except Exception:
+      return 0
+  return mode
 
 
 def is_stock10_lateral_enabled(params, CP, CI) -> bool:
@@ -148,9 +189,10 @@ def resolve_stock10_lat_delay(CP, live_delay_msg, live_delay_valid: bool, custom
 class LatControlTorqueV1(LatControl):
   """openpilot v1.0 LatControlTorque (곡률 버퍼 개선판)."""
 
-  def __init__(self, CP, CI, dt: float = DT_CTRL):
+  def __init__(self, CP, CI, dt: float = DT_CTRL, ignore_custom_params: bool = False):
     super().__init__(CP, CI)
     self.dt = float(dt)
+    self.ignore_custom_params = bool(ignore_custom_params)
     self.default_lat_delay = float(CP.steerActuatorDelay) + 0.2
     self.torque_params = CP.lateralTuning.torque.as_builder()
     self.latAccelFactor_default = float(self.torque_params.latAccelFactor)
@@ -180,6 +222,14 @@ class LatControlTorqueV1(LatControl):
     self.pid.set_limits(self.steer_max * factor, -self.steer_max * factor)
 
   def _refresh_custom_params(self, force: bool = False):
+    if self.ignore_custom_params:
+      if self.lateralTorqueCustom > 0 or force:
+        self.torque_params.latAccelFactor = self.latAccelFactor_default
+        self.torque_params.friction = self.friction_default
+        self.torque_params.latAccelOffset = self.latAccelOffset_default
+        self.update_limits()
+      self.lateralTorqueCustom = 0
+      return
     if self.params is None:
       return
     try:
@@ -208,7 +258,7 @@ class LatControlTorqueV1(LatControl):
     self.lateralTorqueCustom = custom
 
   def update_live_torque_params(self, latAccelFactor, latAccelOffset, friction):
-    if self.lateralTorqueCustom > 0:
+    if self.lateralTorqueCustom > 0 and not self.ignore_custom_params:
       return
     if not (math.isfinite(latAccelFactor) and math.isfinite(latAccelOffset) and math.isfinite(friction)):
       return

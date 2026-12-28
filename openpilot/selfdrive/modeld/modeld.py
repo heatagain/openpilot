@@ -3,6 +3,7 @@ import os
 os.environ['GMMU'] = '0' # for usbgpu fast loading, noop for qcom
 from tinygrad.tensor import Tensor
 import time
+import math
 import threading
 import numpy as np
 import openpilot.cereal.messaging as messaging
@@ -24,6 +25,7 @@ from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
 from openpilot.selfdrive.controls.lib.desire_lib.boundary_observer import BoundaryObserver
 from openpilot.selfdrive.controls.lib.desire_lib.tesla_turn import turn_signal_context
 from openpilot.selfdrive.controls.lib.drive_helpers import get_accel_from_plan, smooth_value, get_curvature_from_plan
+from openpilot.selfdrive.controls.lib.latcontrol_torque_v1 import get_effective_stock10_lateral_mode, resolve_stock10_lat_delay
 from openpilot.selfdrive.modeld.parse_model_outputs import Parser
 from openpilot.selfdrive.modeld.compile_modeld import make_input_queues, WARP_INPUTS, POLICY_INPUTS
 from openpilot.selfdrive.modeld.fill_model_msg import fill_model_msg, fill_driving_model_data, fill_pose_msg, PublishState
@@ -89,6 +91,11 @@ def get_lat_smooth_seconds_dynamic(model_output: dict[str, np.ndarray],
   dynamic_lat_smooth_seconds = float(np.clip(base_lat_smooth_seconds + extra_smooth_seconds, 0.0, 0.60))
 
   return dynamic_lat_smooth_seconds, y_std_1s, extra_smooth_seconds
+
+
+def resolve_modeld_stock10_full_delay(CP, live_delay_msg, live_delay_valid: bool) -> float:
+  """모드 3(1.0 방식)에서 controlsd 버퍼와 동일한 지연값(liveDelay 우선, 폴백 CP+0.2)을 사용한다."""
+  return resolve_stock10_lat_delay(CP, live_delay_msg, live_delay_valid, 0.0)
 
 
 def get_action_from_model(model_output: dict[str, np.ndarray], prev_action: log.ModelDataV2.Action,
@@ -409,6 +416,10 @@ def main(demo=False):
   else:
     CP = messaging.log_from_bytes(params.get("CarParams", block=True), car.CarParams)
   cloudlog.info("modeld got CarParams: %s", CP.brand)
+  stock10_lat_mode = 0 if demo else get_effective_stock10_lateral_mode(params)
+  stock10_lat_full = (stock10_lat_mode == 3)
+  if stock10_lat_full:
+    cloudlog.info("modeld running in Stock10Lateral mode 3 (full 1.0 pipeline)")
 
   # TODO this needs more thought, use .2s extra for now to estimate other delays
   # TODO Move smooth seconds to action function
@@ -434,7 +445,7 @@ def main(demo=False):
   lat_smooth_seconds = LAT_SMOOTH_SECONDS
   vEgoStopping = get_stopping_speed(params)
   camera_yaw_trim_deg = params.get_float("CameraYawTrimDeg") * 0.01
-  lat_delay_dynamic = lat_smooth_seconds
+  lat_delay_dynamic = (CP.steerActuatorDelay + 0.2) if stock10_lat_full else lat_smooth_seconds
   diagnostics = RuntimeDiagnostics('modeld', cloudlog.event)
   camera_gap = CameraGapTrace(cloudlog.event)
   while True:
@@ -508,6 +519,8 @@ def main(demo=False):
     transforms = {name: model_transform_extra if 'big' in name else model_transform_main for name in model.vision_input_names}
     frame_delay = DT_MDL # compensate for time passed since the frame was captured: current_time - timestamp_eof is 50ms on average
     action_delay = DT_MDL / 2 # middle of the interval between model output (current state) and next frame (expected state)
+    if stock10_lat_full:
+      lat_delay_dynamic = resolve_modeld_stock10_full_delay(CP, sm["liveDelay"], bool(sm.valid["liveDelay"]))
     lat_action_t = lat_delay_dynamic + frame_delay + action_delay
     long_action_t = long_delay + frame_delay + action_delay
     inputs: dict[str, np.ndarray] = {
@@ -566,14 +579,22 @@ def main(demo=False):
       drivingdata_send = messaging.new_message('drivingModelData')
       posenet_send = messaging.new_message('cameraOdometry')
 
-      lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = get_lat_smooth_seconds_dynamic(
-          model_output,
-          lat_smooth_seconds,
-        )
-      if custom_lat_delay > 0.0:
-        lat_delay_dynamic = custom_lat_delay + lat_smooth_seconds_dynamic
+      if stock10_lat_full:
+        lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = 0.0, 0.0, 0.0
+        lat_delay_dynamic = resolve_modeld_stock10_full_delay(CP, sm["liveDelay"], bool(sm.valid["liveDelay"]))
+        if not sm["carControl"].latActive:
+          cur_curv = float(sm["carControl"].currentCurvature)
+          if math.isfinite(cur_curv):
+            prev_action.desiredCurvature = cur_curv
       else:
-        lat_delay_dynamic = sm["liveDelay"].lateralDelay + lat_smooth_seconds_dynamic
+        lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = get_lat_smooth_seconds_dynamic(
+            model_output,
+            lat_smooth_seconds,
+          )
+        if custom_lat_delay > 0.0:
+          lat_delay_dynamic = custom_lat_delay + lat_smooth_seconds_dynamic
+        else:
+          lat_delay_dynamic = sm["liveDelay"].lateralDelay + lat_smooth_seconds_dynamic
 
       action = get_action_from_model(model_output, prev_action, lat_action_t, long_action_t, v_ego, lat_smooth_seconds_dynamic, vEgoStopping)
       prev_action = action
