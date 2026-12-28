@@ -218,7 +218,9 @@ class Controls:
         steer_actuator_delay = self.sm['liveDelay'].lateralDelay
     
     def smooth_value(val, prev_val, tau):
-      alpha = 1 - np.exp(-DT_CTRL / tau) if tau > 0 else 1
+      if tau <= 0:
+        return val
+      alpha = 1 - np.exp(-DT_CTRL / tau)
       return alpha * val + (1 - alpha) * prev_val
 
     if stock10_lat and not math.isfinite(self.desired_curvature):

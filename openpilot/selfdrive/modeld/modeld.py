@@ -582,10 +582,9 @@ def main(demo=False):
       if stock10_lat_full:
         lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = 0.0, 0.0, 0.0
         lat_delay_dynamic = resolve_modeld_stock10_full_delay(CP, sm["liveDelay"], bool(sm.valid["liveDelay"]))
-        if not sm["carControl"].latActive:
+        if not sm["carControl"].latActive or not math.isfinite(prev_action.desiredCurvature):
           cur_curv = float(sm["carControl"].currentCurvature)
-          if math.isfinite(cur_curv):
-            prev_action.desiredCurvature = cur_curv
+          prev_action.desiredCurvature = cur_curv if math.isfinite(cur_curv) else 0.0
       else:
         lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = get_lat_smooth_seconds_dynamic(
             model_output,

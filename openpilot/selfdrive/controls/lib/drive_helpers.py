@@ -79,7 +79,9 @@ def clamp(val, min_val, max_val):
   return clamped_val, clamped_val != val
 
 def smooth_value(val, prev_val, tau, dt=DT_MDL):
-  alpha = 1 - np.exp(-dt/tau) if tau > 0 else 1
+  if tau <= 0:
+    return val
+  alpha = 1 - np.exp(-dt/tau)
   return alpha * val + (1 - alpha) * prev_val
 
 

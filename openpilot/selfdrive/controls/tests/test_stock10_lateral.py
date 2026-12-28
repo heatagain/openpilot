@@ -494,11 +494,39 @@ def test_effective_mode_latch_and_card_call_order():
   assert latch_stock10_lateral_mode(fp_bad, cp, ci_ok) == 2
   assert fp_bad.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 2
 
-  # 미지원 차종(NNFF 등)은 항상 0 강제
-  fp_nnff = FakeParams({'Stock10Lateral': 3, STOCK10_LATERAL_EFFECTIVE_PARAM: 3})
-  assert latch_stock10_lateral_mode(fp_nnff, cp, ci_nnff) == 0
-  assert fp_nnff.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
-  assert get_effective_stock10_lateral_mode(fp_nnff, cp, ci_nnff) == 0
+  # 주행 중 NNFF/NNFFLite 변경 + controlsd/card 재시작 시 기존 래치값 보존 (modeld·torqued와 불일치 0)
+  ci_nnff_lite = make_linear_ci(use_nnff_lite=True)
+  fp_live_nnff = FakeParams({'Stock10Lateral': 3})
+  assert latch_stock10_lateral_mode(fp_live_nnff, cp, ci_ok) == 3
+  assert get_effective_stock10_lateral_mode(fp_live_nnff, cp, ci_nnff_lite) == 3
+  assert get_effective_stock10_lateral_mode(fp_live_nnff, cp, ci_nnff) == 3
+  assert latch_stock10_lateral_mode(fp_live_nnff, cp, ci_nnff) == 3
+  assert fp_live_nnff.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 3
+
+  # 신규 주행 시작 시 NNFF/NNFFLite ON이면 0 래치, 이후 NNFF 꺼져도 재시작 시 0 유지
+  for ci_start_nnff in (ci_nnff, ci_nnff_lite):
+    fp_start = FakeParams({'Stock10Lateral': 3})
+    assert latch_stock10_lateral_mode(fp_start, cp, ci_start_nnff) == 0
+    assert fp_start.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
+    assert get_effective_stock10_lateral_mode(fp_start, cp, ci_ok) == 0
+    assert latch_stock10_lateral_mode(fp_start, cp, ci_ok) == 0
+
+  # 정적 미지원 차종(각도 제어/비선형)은 기존 래치값이 3이어도 항상 0 강제
+  cp_angle = cp.as_builder()
+  cp_angle.steerControlType = car.CarParams.SteerControlType.angle
+  fp_static = FakeParams({'Stock10Lateral': 3, STOCK10_LATERAL_EFFECTIVE_PARAM: 3})
+  assert latch_stock10_lateral_mode(fp_static, cp_angle.as_reader(), ci_ok) == 0
+  assert fp_static.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
+  assert get_effective_stock10_lateral_mode(fp_static, cp_angle.as_reader(), ci_ok) == 0
+
+  def fake_siglin(*_a, **_kw):
+    return 0.0
+
+  ci_nl = NS(use_nnff=False, use_nnff_lite=False, torque_from_lateral_accel=lambda: fake_siglin)
+  fp_nl = FakeParams({'Stock10Lateral': 3, STOCK10_LATERAL_EFFECTIVE_PARAM: 3})
+  assert latch_stock10_lateral_mode(fp_nl, cp, ci_nl) == 0
+  assert fp_nl.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
+  assert get_effective_stock10_lateral_mode(fp_nl, cp, ci_nl) == 0
 
   # card.py가 put("CarParams", cp_bytes) 직전에 latch_stock10_lateral_mode 호출 확인
   card_path = Path(__file__).parents[2] / 'car' / 'card.py'
@@ -721,9 +749,37 @@ def test_modeld_mode3_helpers_and_branches():
   assert 'stock10_lat_mode = 0 if demo else get_effective_stock10_lateral_mode(params)' in source
   assert 'stock10_lat_full = (stock10_lat_mode == 3)' in source
   assert 'lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = 0.0, 0.0, 0.0' in source
-  assert 'if math.isfinite(cur_curv):' in source
-  assert 'prev_action.desiredCurvature = cur_curv' in source
+  assert 'if not sm["carControl"].latActive or not math.isfinite(prev_action.desiredCurvature):' in source
+  assert 'prev_action.desiredCurvature = cur_curv if math.isfinite(cur_curv) else 0.0' in source
   assert 'get_lat_smooth_seconds_dynamic(' in source
+
+  # smooth_value tau=0 NaN 오염 차단 & get_action_from_model 복구 확인
+  from openpilot.selfdrive.controls.lib.drive_helpers import smooth_value
+  from openpilot.selfdrive.modeld.constants import ModelConstants, Plan
+  assert smooth_value(0.005, float('nan'), 0.0) == pytest.approx(0.005)
+  assert math.isnan(smooth_value(0.005, float('nan'), 0.1))
+
+  action_names = {'get_action_from_model', 'get_accel_from_plan', 'get_curvature_from_plan',
+                  'curv_from_psis', 'LONG_SMOOTH_SECONDS', 'MIN_LAT_CONTROL_SPEED'}
+  action_body = [n for n in tree.body if
+                 (isinstance(n, ast.FunctionDef) and n.name in action_names) or
+                 (isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id in action_names for t in n.targets))]
+  action_ns = {
+    'np': np, 'ModelConstants': ModelConstants, 'Plan': Plan, 'log': log,
+    'smooth_value': smooth_value,
+    'get_accel_from_plan': lambda *_a, **_kw: (0.0, False, 0.0, 0.0),
+    'get_curvature_from_plan': lambda *_a, **_kw: 0.0,
+  }
+  exec(compile(ast.Module(body=action_body, type_ignores=[]), str(modeld_path), 'exec'), action_ns)
+  plan = np.zeros((1, ModelConstants.IDX_N, ModelConstants.PLAN_WIDTH))
+  output = {'plan': plan, 'action': np.array([[0.5, 0.0]])}
+  prev_nan = NS(desiredCurvature=float('nan'), desiredAcceleration=0.0, desiredVelocity=10.0)
+  recovered = action_ns['get_action_from_model'](output, prev_nan, 0.3, 0.4, 10.0, 0.0, 0.05)
+  assert recovered.desiredCurvature == pytest.approx(0.005)
+  # tau > 0 기존 동작 유지 (유한한 prev에서 지수 평활)
+  prev_ok = NS(desiredCurvature=0.001, desiredAcceleration=0.0, desiredVelocity=10.0)
+  smoothed = action_ns['get_action_from_model'](output, prev_ok, 0.3, 0.4, 10.0, 0.1, 0.05)
+  assert smoothed.desiredCurvature == pytest.approx(smooth_value(0.005, 0.001, 0.1))
 
 
 def test_controlsd_publish_steer_limited_gated_by_stock10_lat():

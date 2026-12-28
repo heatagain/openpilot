@@ -95,8 +95,8 @@ class Stock10LatPID:
     return self.control
 
 
-def is_stock10_lateral_supported(CP, CI) -> bool:
-  """선형 토크 제어 차종이면서 NNFF/각도/VW MEB가 아닌 경우에만 True를 반환한다."""
+def is_stock10_lateral_car_supported(CP, CI) -> bool:
+  """정적 차종 조건(선형 토크 제어, 각도/VW MEB 제외)만 판정한다(주행 중 가변 NNFF 설정 제외)."""
   if CP is None or CI is None:
     return False
   if CP.steerControlType == car.CarParams.SteerControlType.angle:
@@ -105,11 +105,18 @@ def is_stock10_lateral_supported(CP, CI) -> bool:
     return False
   if is_volkswagen_meb(CP):
     return False
-  if bool(getattr(CI, 'use_nnff', False)) or bool(getattr(CI, 'use_nnff_lite', False)):
-    return False
   cb = CI.torque_from_lateral_accel()
   func = getattr(cb, '__func__', getattr(cb, 'func', cb))
   return func is CarInterfaceBase.torque_from_lateral_accel_linear
+
+
+def is_stock10_lateral_supported(CP, CI) -> bool:
+  """선형 토크 제어 차종이면서 NNFF/각도/VW MEB가 아닌 경우에만 True를 반환한다."""
+  if not is_stock10_lateral_car_supported(CP, CI):
+    return False
+  if bool(getattr(CI, 'use_nnff', False)) or bool(getattr(CI, 'use_nnff_lite', False)):
+    return False
+  return True
 
 
 def _parse_strict_int_mode(raw, allowed) -> int | None:
@@ -131,8 +138,12 @@ def get_stock10_lateral_mode(params, CP, CI) -> int:
 
 
 def get_effective_stock10_lateral_mode(params, CP=None, CI=None) -> int:
-  """card가 CarParams 저장 직전에 래치한 주행별 유효 모드만 엄격하게 조회한다(폴백 금지)."""
-  if (CP is not None or CI is not None) and not is_stock10_lateral_supported(CP, CI):
+  """card가 CarParams 저장 직전에 래치한 주행별 유효 모드만 엄격하게 조회한다(폴백 금지).
+
+  주행 중 NNFF/NNFFLite 설정이 바뀌고 controlsd만 재시작하더라도 modeld·torqued와 모드가
+  갈라지지 않도록, 정적 차종 조건(is_stock10_lateral_car_supported)만 재검사한다.
+  """
+  if (CP is not None or CI is not None) and not is_stock10_lateral_car_supported(CP, CI):
     return 0
   if params is None or not hasattr(params, "get"):
     return 0
@@ -146,7 +157,7 @@ def get_effective_stock10_lateral_mode(params, CP=None, CI=None) -> int:
 
 def latch_stock10_lateral_mode(params, CP, CI) -> int:
   """주행별 유효 모드를 1회 래치해 modeld·controlsd·torqued가 같은 모드를 보게 한다."""
-  if not is_stock10_lateral_supported(CP, CI):
+  if not is_stock10_lateral_car_supported(CP, CI):
     mode = 0
   else:
     existing = None
@@ -155,6 +166,7 @@ def latch_stock10_lateral_mode(params, CP, CI) -> int:
         existing = _parse_strict_int_mode(params.get(STOCK10_LATERAL_EFFECTIVE_PARAM), (0, *STOCK10_LATERAL_VALID_MODES))
       except Exception:
         existing = None
+    # 이미 래치된 값이 있으면 주행 중 NNFF/Stock10Lateral 변경 후 card 재시작 시에도 보존
     mode = existing if existing is not None else get_stock10_lateral_mode(params, CP, CI)
   if params is not None and hasattr(params, "put_int"):
     try:
