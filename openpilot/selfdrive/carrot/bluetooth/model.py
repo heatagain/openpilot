@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sys
 import time
 import uuid
 
@@ -50,6 +51,9 @@ def atomic_json(path, value, mode=0o600):
       json.dump(value, f, ensure_ascii=False)
       f.flush()
     os.replace(temporary, path)
+    if sys.platform != 'linux':
+      from openpilot.common.command_revision import notify_local
+      notify_local(path)
   finally:
     temporary.unlink(missing_ok=True)
 
@@ -332,6 +336,26 @@ class CommandReader:
     self.seen = deque(maxlen=128)
     self.last_check = 0.0
     self.is_repeat = False
+    self.inputs = None
+
+  def bind_io(self, io):
+    self.inputs = io.watch(lambda: self._receive(io.clock), changes=(self.path, self.cancelled_path, self.learning_path))
+
+  def _fresh(self, message, now):
+    created = message.get('time')
+    return isinstance(created, (int, float)) and self.started <= created <= now and now - created <= COMMAND_TTL
+
+  def _receive(self, clock):
+    payload = read_json(self.path, {})
+    messages = payload.get('events', [payload]) if isinstance(payload, dict) else []
+    if not isinstance(messages, list):
+      return (), {}, {}
+    now = clock()
+    events = tuple(m if self._fresh(m, now) else {'id': m['id']} for m in messages[-64:]
+                   if isinstance(m, dict) and isinstance(m.get('id'), str) and m['id'] not in self.seen)
+    if not any('time' in event for event in events):
+      return events, {}, {}
+    return events, read_json(self.learning_path, {}), read_json(self.cancelled_path, {})
 
   def read(self, allowed=True, now=None):
     self.is_repeat = False
@@ -339,27 +363,27 @@ class CommandReader:
     if now - self.last_check < 0.02:
       return None
     self.last_check = now
-    payload = read_json(self.path, {})
-    if not isinstance(payload, dict):
-      return None
-    messages = payload.get('events', [payload])
-    if not isinstance(messages, list):
-      return None
-    checked = False
-    for message in messages[-64:]:
-      if not isinstance(message, dict) or not isinstance(message.get('id'), str) or message['id'] in self.seen:
+    if self.inputs is None:
+      messages, learning, cancelled = self._receive(lambda: now)
+    else:
+      item = self.inputs.latest
+      if item is None or not 0 <= self.inputs.clock() - item[0] <= .06:
+        self.started = max(self.started, now)
+        return None
+      messages, learning, cancelled = item[1]
+      if messages and not self.inputs.current(item):
+        # A replaced journal can be a disconnect/prune, an address-specific
+        # cancellation or a new press. Let the producer revalidate the batch.
+        return None
+      now = max(now, self.inputs.clock())
+    for message in messages:
+      if message['id'] in self.seen:
         continue
       self.seen.append(message['id'])
       self.last_id = message['id']
-      created = message.get('time', 0)
-      if not isinstance(created, (int, float)) or not self.started <= created <= now or now - created > COMMAND_TTL:
+      if not self._fresh(message, now):
         continue
-      # Most polls are empty or already consumed. Never reuse permission
-      # information across polls, even for repeated presses from one device.
-      if not checked:
-        learning = read_json(self.learning_path, {})
-        cancelled = read_json(self.cancelled_path, {})
-        checked = True
+      created = message['time']
       cutoff = cancelled.get(message.get('address'), 0) if isinstance(cancelled, dict) else 0
       if isinstance(cutoff, (int, float)) and created <= cutoff:
         continue
