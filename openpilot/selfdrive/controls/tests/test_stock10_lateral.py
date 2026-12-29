@@ -781,12 +781,19 @@ def test_modeld_mode3_helpers_and_branches():
   assert ns['resolve_modeld_stock10_full_delay'](cp, ld_bad, True) == pytest.approx(0.30)
   assert ns['resolve_modeld_stock10_full_delay'](cp, ld_ok, False) == pytest.approx(0.30)
 
-  # modeld.py에 모드 3 시동 1회 래치 읽기, 5프레임 라이브 폴링, 즉시 설정 재조회, NaN 복구 확인
+  # Check the first inference after leaving mode 3, before postprocessing.
   assert 'stock10_lat_mode = 0 if demo else get_effective_stock10_lateral_mode(params)' in source
-  assert 'if not demo and frame % 5 == 0:' in source
+  poll = next(n for n in ast.walk(tree) if isinstance(n, ast.If) and ast.unparse(n.test) == 'not demo'
+              and 'new_stock10_mode' in ast.unparse(n))
+  assert source.index('sm.update(0)') < source.index('new_stock10_mode =') < source.index('lat_action_t =')
+  for manual, expected in ((30, 0.48), (0, 0.61)):
+    env = dict(demo=False, stock10_lat_mode=3, stock10_lat_full=True, lat_delay_dynamic=0.43,
+               get_effective_stock10_lateral_mode=lambda p: 1, sm={'liveDelay': NS(lateralDelay=0.43)},
+               params=FakeParams({'SteerActuatorDelay': manual, 'LatSmoothSec': 18}))
+    exec(compile(ast.Module([poll], []), 'modeld.py', 'exec'), env)
+    assert not env['stock10_lat_full'] and env['lat_delay_dynamic'] == pytest.approx(expected)
   assert 'new_stock10_mode = get_effective_stock10_lateral_mode(params)' in source
   assert 'if was_full and not stock10_lat_full:' in source
-  assert 'elif not was_full and stock10_lat_full:' in source
   assert 'stock10_lat_full = (stock10_lat_mode == 3)' in source
   assert 'lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = 0.0, 0.0, 0.0' in source
   assert 'if not sm["carControl"].latActive or not math.isfinite(prev_action.desiredCurvature):' in source
@@ -880,6 +887,13 @@ def test_controlsd_live_mode_switching_0_1_2_3(monkeypatch):
   # 1 -> 2 -> 1: pid/jerk 리셋 없이 범프리스
   ctrl10.pid.i = 0.33
   ctrl10.jerk_filter.x = 0.44
+  # Lost async write and stale Effective value must recover without a reset.
+  for stale in (None, 0, True, 3):
+    fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] = stale
+    sync()
+    assert type(fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM]) is int
+    assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 1
+    assert ctrl10.pid.i == pytest.approx(0.33) and ctrl10.jerk_filter.x == pytest.approx(0.44)
   fp.store['Stock10Lateral'] = 2
   sync()
   assert control.stock10_lat_mode == 2 and fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 2

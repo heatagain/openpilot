@@ -465,17 +465,6 @@ def main(demo=False):
   while True:
     loop_start, cpu_start = time.monotonic(), time.thread_time()
     frame += 1
-    if not demo and frame % 5 == 0:
-      new_stock10_mode = get_effective_stock10_lateral_mode(params)
-      if new_stock10_mode != stock10_lat_mode:
-        was_full = stock10_lat_full
-        stock10_lat_mode = new_stock10_mode
-        stock10_lat_full = (stock10_lat_mode == 3)
-        if was_full and not stock10_lat_full:
-          custom_lat_delay = params.get_float("SteerActuatorDelay") * 0.01
-          lat_smooth_seconds = params.get_float("LatSmoothSec") * 0.01
-        elif not was_full and stock10_lat_full:
-          lat_delay_dynamic = resolve_modeld_stock10_full_delay(CP, sm["liveDelay"], bool(sm.valid["liveDelay"]))
     if frame % 100 == 0:
       custom_lat_delay = params.get_float("SteerActuatorDelay") * 0.01
       lat_smooth_seconds = params.get_float("LatSmoothSec") * 0.01
@@ -499,6 +488,18 @@ def main(demo=False):
     recv_cpu_ms = (time.thread_time() - receive_cpu) * 1000
     polls, usb_ms, manifest_ms, poll_ms, poll_errors = status_poll.sample
     sm.update(0)
+    if not demo:
+      new_stock10_mode = get_effective_stock10_lateral_mode(params)
+      if new_stock10_mode != stock10_lat_mode:
+        was_full = stock10_lat_full
+        stock10_lat_mode = new_stock10_mode
+        stock10_lat_full = (stock10_lat_mode == 3)
+        if was_full and not stock10_lat_full:
+          custom_lat_delay = params.get_float("SteerActuatorDelay") * 0.01
+          lat_smooth_seconds = params.get_float("LatSmoothSec") * 0.01
+          # The new model output's uncertainty is only available after inference.
+          base_delay = custom_lat_delay if custom_lat_delay > 0.0 else sm["liveDelay"].lateralDelay
+          lat_delay_dynamic = base_delay + lat_smooth_seconds
     if hasattr(model, 'update'):
       model.update(sm, meta_main)
     desire = DH.desire

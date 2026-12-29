@@ -133,6 +133,14 @@ class Controls:
       return
     new_mode = read_stock10_lateral_setting(self.params)
     if not force and new_mode == self.stock10_lat_mode:
+      # A queued Params write can fail after the controller has switched.
+      # Repair only the shared value, without resetting controller state.
+      try:
+        effective = self.params.get(STOCK10_LATERAL_EFFECTIVE_PARAM)
+        if type(effective) is not int or effective != new_mode:
+          self.params.put_int_nonblocking(STOCK10_LATERAL_EFFECTIVE_PARAM, new_mode)
+      except Exception:
+        cloudlog.exception("Failed to resync Stock10LateralEffective")
       return
     prev_mode = self.stock10_lat_mode
     self.stock10_lat_mode = new_mode
