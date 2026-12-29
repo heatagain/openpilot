@@ -1251,7 +1251,7 @@ def test_control_io_tuning_wiring_for_stock10_lateral(monkeypatch):
   lac_stock10 = v1_mod.LatControlTorqueV1(cp, ci)
   ctrl = NS(
     params=fp,
-    physical_blinker_hold=NS(bind_io=lambda _io: None),
+    physical_blinker_hold=NS(bind_cereal=lambda _io: None),
     carrot_controls=NS(params=None),
     LoC=NS(params=None),
     LaC_stock=lac_stock,
