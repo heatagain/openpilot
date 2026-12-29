@@ -927,6 +927,40 @@ def test_controlsd_live_mode_switching_0_1_2_3(monkeypatch):
     assert control.stock10_lat_mode == 0 and control.LaC is fake_stock
 
 
+def test_live_switch_to_stock_applies_custom_params_on_first_frame(monkeypatch):
+  import openpilot.selfdrive.controls.lib.latcontrol_torque as stock_mod
+  import openpilot.selfdrive.controls.lib.latcontrol_torque_v1 as v1_mod
+  fp = FakeParams({
+    'Stock10Lateral': 1, 'Stock10LateralSupported': True, 'LateralTorqueCustom': 1,
+    'LateralTorqueAccelFactor': 2250, 'LateralTorqueFriction': 20,
+    'LateralTorqueKpV': 130, 'LateralTorqueKiV': 20, 'LateralTorqueKf': 85,
+  })
+  monkeypatch.setattr(stock_mod, 'Params', lambda: fp)
+  monkeypatch.setattr(v1_mod, 'Params', lambda: fp)
+  src = (Path(__file__).resolve().parents[1] / 'controlsd.py').read_text(encoding='utf-8')
+  fn = next(n for c in ast.parse(src).body if isinstance(c, ast.ClassDef) and c.name == 'Controls'
+            for n in c.body if isinstance(n, ast.FunctionDef) and n.name == '_sync_stock10_lateral_mode')
+  ns = dict(vars(v1_mod))
+  exec(compile(ast.Module([fn], []), 'controlsd.py', 'exec'), ns)
+  sync = ns['_sync_stock10_lateral_mode']
+
+  cp, ci = make_elantra_cp(), make_linear_ci()
+  stock = stock_mod.LatControlTorque(cp, ci)
+  ctrl = NS(params=fp, stock10_lat_supported=True, stock10_lat_mode=0, stock10_lat=False,
+            steer_limited_by_safety=False, LaC_stock=stock, LaC_stock10=v1_mod.LatControlTorqueV1(cp, ci), LaC=stock)
+  sync(ctrl, force=True)
+  assert ctrl.LaC is ctrl.LaC_stock10
+
+  fp.store['Stock10Lateral'] = 0
+  sync(ctrl)
+  assert ctrl.LaC is stock
+  cs = NS(vEgo=14.0, steeringAngleDeg=5.0, steeringPressed=False, steeringRateDeg=0.0, aEgo=0.0)
+  stock.update(True, cs, VehicleModel(cp), NS(angleOffsetDeg=0.0, roll=0.0), False, 0.0, None, False)
+  assert stock.torque_params.latAccelFactor == pytest.approx(2.25)
+  assert stock.torque_params.friction == pytest.approx(0.02)
+  assert stock.pid.k_f == pytest.approx(0.85)
+
+
 def test_controlsd_publish_steer_limited_gated_by_stock10_lat():
   path = Path(__file__).parents[1] / 'controlsd.py'
   tree = ast.parse(path.read_text(encoding='utf-8'))

@@ -141,6 +141,8 @@ class Controls:
       self.LaC = self.LaC_stock
       if prev_mode != 0:
         self.LaC_stock.reset()
+        # 첫 update에서 수동 토크 설정을 바로 읽게 한다(10프레임 주기 대기 중 순정 기본값 출력 방지)
+        self.LaC_stock.frame = 9
         self.steer_limited_by_safety = False
     else:
       self.LaC = self.LaC_stock10
