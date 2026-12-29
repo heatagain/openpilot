@@ -626,8 +626,12 @@ class Controls:
                                  'LongTuningKpV', 'LongTuningKiV', 'LongTuningKf', 'LateralTorqueAccelFactor', 'LateralTorqueFriction',
                                  'LateralTorqueKpV', 'LateralTorqueKiV', 'LateralTorqueKf', 'LateralTorqueKd'))
     self.carrot_controls.params = self.LoC.params = self.params
-    if isinstance(self.LaC, LatControlTorque):
+    if self.LaC_stock is not None:
+      self.LaC_stock.params = self.params
+    elif isinstance(self.LaC, LatControlTorque):
       self.LaC.params = self.params
+    if self.LaC_stock10 is not None:
+      self.LaC_stock10.params = self.params
     io.start()
     rk = Ratekeeper(100, print_delay_threshold=None)
     while True:

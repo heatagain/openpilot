@@ -1203,3 +1203,131 @@ def test_torqued_cache_guard_off_first_boot_and_change(monkeypatch):
   fp_live.store['LiveTorqueParameters'] = make_cache_evt()
   est_live.check_live_stock10_cache()
   assert 'LiveTorqueParameters' in fp_live.store
+
+
+def test_control_io_tuning_wiring_for_stock10_lateral(monkeypatch):
+  from openpilot.common.control_io import ControlIO, Tuning
+
+  # 1) controlsd.Controls.run이 LaC_stock / LaC_stock10 모두에 Tuning을 주입하는지 확인
+  controlsd_path = Path(__file__).parents[1] / 'controlsd.py'
+  tree = ast.parse(controlsd_path.read_text(encoding='utf-8'))
+  cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Controls')
+  run_fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == 'run')
+  sync_fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == '_sync_stock10_lateral_mode')
+
+  class StopLoop(BaseException):
+    pass
+
+  class FakeIO:
+    def __init__(self):
+      self.background = self
+      self.jobs = []
+      self.started = False
+
+    def every(self, cb, interval=0.):
+      self.jobs.append((cb, interval))
+
+    def start(self):
+      self.started = True
+
+  class FakeRatekeeper:
+    def __init__(self, *_a, **_kw):
+      pass
+
+    def monitor_time(self):
+      raise StopLoop
+
+  fp = FakeParams({
+    'Stock10Lateral': 2,
+    'Stock10LateralSupported': True,
+    'LateralTorqueCustom': 1,
+    'LateralTorqueAccelFactor': 2250,
+    'LateralTorqueFriction': 20,
+  })
+  import openpilot.selfdrive.controls.lib.latcontrol_torque_v1 as v1_mod
+  monkeypatch.setattr(v1_mod, 'Params', lambda: fp)
+  cp, ci = make_elantra_cp(lat_accel_factor=2.220, friction=0.1404), make_linear_ci()
+  lac_stock = NS(params=fp, reset=lambda: None)
+  lac_stock10 = v1_mod.LatControlTorqueV1(cp, ci)
+  ctrl = NS(
+    params=fp,
+    physical_blinker_hold=NS(bind_io=lambda _io: None),
+    carrot_controls=NS(params=None),
+    LoC=NS(params=None),
+    LaC_stock=lac_stock,
+    LaC_stock10=lac_stock10,
+    LaC=lac_stock10,
+    stock10_lat_supported=True,
+    stock10_lat_mode=2,
+    stock10_lat=True,
+    steer_limited_by_safety=False,
+    update=lambda: None,
+    state_control=lambda: (None, None),
+    publish=lambda *_a: None,
+  )
+
+  import openpilot.common.control_io as control_io_mod
+  monkeypatch.setattr(control_io_mod, 'ControlIO', FakeIO)
+  ns = {
+    'LatControlTorque': type('LatControlTorque', (), {}),
+    'Ratekeeper': FakeRatekeeper,
+    'STOCK10_LATERAL_EFFECTIVE_PARAM': STOCK10_LATERAL_EFFECTIVE_PARAM,
+    'read_stock10_lateral_setting': read_stock10_lateral_setting,
+  }
+  exec(compile(ast.Module(body=[run_fn, sync_fn], type_ignores=[]), str(controlsd_path), 'exec'), ns)
+  with pytest.raises(StopLoop):
+    ns['run'](ctrl)
+
+  assert isinstance(ctrl.params, Tuning)
+  assert ctrl.LaC_stock.params is ctrl.params
+  assert ctrl.LaC_stock10.params is ctrl.params
+
+  # Tuning 스냅샷은 begin_frame() 전까지 기존 값을 유지하고, 비튜닝 키(get/put_int_nonblocking)는 원본에 위임
+  fp.store['LateralTorqueAccelFactor'] = 2400
+  fp.store['LateralTorqueFriction'] = 50
+  ctrl.params.refresh()
+  lac_stock10._refresh_custom_params(force=True)
+  assert lac_stock10.torque_params.latAccelFactor == pytest.approx(2.250)
+  assert lac_stock10.torque_params.friction == pytest.approx(0.020)
+
+  ctrl.params.begin_frame()
+  lac_stock10._refresh_custom_params(force=True)
+  assert lac_stock10.torque_params.latAccelFactor == pytest.approx(2.400)
+  assert lac_stock10.torque_params.friction == pytest.approx(0.050)
+
+  fp.store['Stock10Lateral'] = 1
+  ns['_sync_stock10_lateral_mode'](ctrl)
+  assert ctrl.stock10_lat_mode == 1
+  assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 1
+
+  # 2) modeld.py mode 3 -> 1 전환이 frame % 100 != 0에서 일어나도 Tuning.begin_frame()으로 최신값 반영
+  modeld_path = Path(__file__).parents[2] / 'modeld' / 'modeld.py'
+  m_tree = ast.parse(modeld_path.read_text(encoding='utf-8'))
+  poll = next(n for n in ast.walk(m_tree) if isinstance(n, ast.If) and ast.unparse(n.test) == 'not demo'
+              and 'new_stock10_mode' in ast.unparse(n))
+  m_fp = FakeParams({'SteerActuatorDelay': 10, 'LatSmoothSec': 5})
+  now = [100.0]
+  io = ControlIO(lambda: now[0])
+  tuning = Tuning(io, m_fp, floats=('SteerActuatorDelay', 'LatSmoothSec'), interval=1.0)
+  m_fp.store['SteerActuatorDelay'] = 30
+  m_fp.store['LatSmoothSec'] = 18
+  now[0] += 1.0
+  io.service()
+  # begin_frame() 전까지는 구 스냅샷(0.10, 0.05)이 남아 있어야 함
+  assert tuning.get_float('SteerActuatorDelay') == pytest.approx(10.0)
+  assert tuning.get_float('LatSmoothSec') == pytest.approx(5.0)
+
+  env = dict(
+    demo=False,
+    stock10_lat_mode=3,
+    stock10_lat_full=True,
+    lat_delay_dynamic=0.43,
+    get_effective_stock10_lateral_mode=lambda p: 1,
+    sm={'liveDelay': NS(lateralDelay=0.43)},
+    params=tuning,
+  )
+  exec(compile(ast.Module([poll], []), 'modeld.py', 'exec'), env)
+  assert env['stock10_lat_full'] is False
+  assert env['custom_lat_delay'] == pytest.approx(0.30)
+  assert env['lat_smooth_seconds'] == pytest.approx(0.18)
+  assert env['lat_delay_dynamic'] == pytest.approx(0.48)

@@ -508,6 +508,8 @@ def main(demo=False):
         stock10_lat_mode = new_stock10_mode
         stock10_lat_full = (stock10_lat_mode == 3)
         if was_full and not stock10_lat_full:
+          if hasattr(params, 'begin_frame'):
+            params.begin_frame()
           custom_lat_delay = params.get_float("SteerActuatorDelay") * 0.01
           lat_smooth_seconds = params.get_float("LatSmoothSec") * 0.01
           # The new model output's uncertainty is only available after inference.
