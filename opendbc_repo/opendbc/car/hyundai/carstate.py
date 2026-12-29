@@ -284,6 +284,18 @@ def _get_ev_mode_state(cp: CANParser) -> tuple[bool, bool]:
   return active, valid
 
 
+def _cluster_road_limit(cp, cp_cam, speed_limit):
+  # A cached SCC11 does not mean the car is still displaying AUTO.
+  now = cp._last_update_nanos
+  nav_ts = cp.ts_nanos.get("Navi_HU", {}).get("SpeedLim_Nav_Clu", 0)
+  scc_ts = cp_cam.ts_nanos.get("SCC11", {}).get("Navi_SCC_Camera_Act", 0)
+  if (nav_ts > 0 and 0 <= now - nav_ts < 2_000_000_000 and len(cp.dat.get(0x544, b"")) == 8 and
+      scc_ts > 0 and 0 <= now - scc_ts <= 200_000_000 and len(cp_cam.dat.get(0x420, b"")) == 8 and
+      0 < speed_limit < 255):
+    return int(speed_limit)
+  return 0
+
+
 def is_canfd_navi_camera_active(values) -> bool:
   return bool(int(values.get("CAMERA_STATUS", 0)) & CANFD_NAVI_CAMERA_ACTIVE_BIT)
 
@@ -341,6 +353,8 @@ class CarState(CarStateBase):
     self.fca11 = None
     self.casper_scc_monitor = CasperSccMonitor() if CP.carFingerprint == CAR.HYUNDAI_CASPER_EV else None
     self.scc11 = None
+    self.navi_road_limit = 0  # 순정 내비 도로 제한속도(Navi_HU), 0이면 없음
+    self.navi_limit_holding = False  # 카메라 때문에 제한속도로 붙잡는 중(계기판 AUTO 녹색)
     self.scc12 = None
     self.scc13 = None
     self.scc14 = None
@@ -479,6 +493,9 @@ class CarState(CarStateBase):
     self.op_params.put_bool("HyundaiCameraSccHint", False)
 
     self.main_enabled = True if self.op_params.get_int("AutoEngage") == 2 else False
+    # MODE 버튼으로 순정 리미트(SLD)를 고르면 openpilot 크루즈 메인도 끈다(일반 CAN, 옵션·기본 꺼짐).
+    self.mode_limiter_sync = self.op_params.get_int("ModeLimiterSync") == 1
+    self.sld_main_down = False
     # The APRK ack watch (_update_aprk) adds optional SPAS1/SPAS2/APRK_DIAG_RESP parser entries, so it runs only when
     # CANFD_BLINKER_KICK is set (CanfdBlinkerKick on at fingerprint time, KICK_CARS, camera-SCC harness: interface.py);
     # without it the parsers stay exactly as in carrot-wip. Like panda's Kick allowlist, it follows the next start.
@@ -616,6 +633,20 @@ class CarState(CarStateBase):
     if self.CRUISE_BUTTON_ALT:
       return cp.vl_all["CRUISE_BUTTON_ALT"]["CruiseSwMain"]
     return cp.vl_all["CLU11"]["CF_Clu_CruiseSwMain"]
+
+  def _update_legacy_main_enabled(self, cp, prev_main_button, main_button):
+    # Some MODE switches select the stock limiter with a separate CLU11 pulse.
+    # Track it even when main wins, so a held button cannot cancel on the next frame.
+    limiter_pressed = False
+    if self.mode_limiter_sync and self.CP.openpilotLongitudinalControl and not self.CRUISE_BUTTON_ALT:
+      for value in cp.vl_all["CLU11"]["CF_Clu_SldMainSW"]:
+        limiter_pressed |= bool(value) and not self.sld_main_down
+        self.sld_main_down = bool(value)
+
+    if prev_main_button == 0 and main_button != 0:
+      self.main_enabled = not self.main_enabled
+    elif limiter_pressed:
+      self.main_enabled = False
 
   def _update_canfd_main_enabled(self, cruise_button, main_button_released):
     if cruise_button in (Buttons.RES_ACCEL, Buttons.SET_DECEL) and self.CP.openpilotLongitudinalControl:
@@ -1044,6 +1075,8 @@ class CarState(CarStateBase):
       speedLimitCam = cp.vl["Navi_HU"]["SpeedLim_Nav_Cam"]
       ret.speedLimit = speedLimit if speedLimit < 255 and speedLimitCam == 1 else 0
       speed_limit_cam = speedLimitCam == 1
+      if self.CP.extFlags & HyundaiExtFlags.NAVI_LIMIT_DISPLAY:
+        self.navi_road_limit = _cluster_road_limit(cp, cp_cam, speedLimit)
     else:
       ret.speedLimit = 0
       ret.speedLimitDistance = 0
@@ -1051,8 +1084,7 @@ class CarState(CarStateBase):
 
     self.update_speed_limit(ret, speed_limit_cam)
 
-    if prev_main_buttons == 0 and self.main_buttons[-1] != 0:
-      self.main_enabled = not self.main_enabled
+    self._update_legacy_main_enabled(cp, prev_main_buttons, self.main_buttons[-1])
 
     ret.vehicleGps = self.vehicle_gps.update(cp, ret.vEgoRaw, ret.gearShifter == GearShifter.reverse)
     return ret

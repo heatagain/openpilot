@@ -1,0 +1,25 @@
+{
+  "name": "V4.4.3",
+  "id": "cc6e7c999612",
+  "date": "2026-12-28",
+  "summary": "Two rounds of varied practice in the simulator. To go back: V4.4.1",
+  "sections": [
+    {
+      "title": "better",
+      "items": [
+        "966 new practice drives",
+        "Even: slow and fast, left, right",
+        "Blinker may stay on 3 s longer"
+      ]
+    },
+    {
+      "title": "watch for",
+      "items": [
+        "May start early at red lights",
+        "Blinker on: may not change lanes",
+        "Exits and U turns still fail",
+        "Does not stop for walkers"
+      ]
+    }
+  ]
+}

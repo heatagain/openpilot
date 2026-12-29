@@ -42,6 +42,7 @@ class DesireHelper:
   def __init__(self, tesla_auto_signals=False, boundary_indicator_supported=False, *, fingerprint='', native_voice_signal=False,
                kick_supported=False):
     self.params = Params()
+    self.tesla_wheel_supported = fingerprint in ("TESLA_MODEL_3", "TESLA_MODEL_Y")
     self.external_indicator_supported = boundary_indicator_supported
     self.boundary_indicator_supported = boundary_indicator_supported or kick_supported
     self.boundary_indicator_enabled = False
@@ -94,6 +95,7 @@ class DesireHelper:
     self.atc_type = ""
     self.atc_active = 0  # 0: 없음, 1: ATC 동작, 2: 충돌
     self.atc_lane_change = False
+    self.waiting_driver_request = False
     self.atc_unverified_lamp = BLINKER_NONE
 
     # auto lane change
@@ -152,17 +154,23 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   # params/model
   # ─────────────────────────────────────────────
-  def _update_params_periodic(self):
+  def read_indicator_settings(self):
+    # Configuration only. Journal, lamp ownership and live commands are evaluated in update().
+    mode = self.params.get_int("AutoBlinkerControl")
+    kick = self.params.get_bool("CanfdBlinkerKick")
+    supported = self.kick_supported if kick else self.external_indicator_supported
+    lamp_mode = supported and mode in (1, 2) and not self.params.get_bool("CanfdBlinkerControl")
+    return (mode, kick, lamp_mode and self.params.get_bool("ManualLaneChangeIndicator"),
+            lamp_mode and self.params.get_bool("ManualTurnIndicator"),
+            lamp_mode and self.params.get_bool("ModelDesireIndicator"),
+            lamp_mode and self.params.get_bool("ModelPathIndicator"))
+
+  def _update_params_periodic(self, indicator_settings=None):
     if self.kick_supported or self.boundary_indicator_supported and (self.frame == 1 or self.frame % 20 == 0):
-      mode = self.params.get_int("AutoBlinkerControl")
-      kick = self.params.get_bool("CanfdBlinkerKick")
+      (mode, kick, self.boundary_indicator_enabled, self.manual_turn_indicator_enabled,
+       self.model_desire_indicator_enabled, self.model_path_indicator_enabled) = (
+        self.read_indicator_settings() if indicator_settings is None else indicator_settings)
       self.manual_indicator_minimum = 2. if self.kick_supported and kick else 0.
-      supported = self.kick_supported if kick else self.external_indicator_supported
-      lamp_mode = supported and mode in (1, 2) and not self.params.get_bool("CanfdBlinkerControl")
-      self.boundary_indicator_enabled = lamp_mode and self.params.get_bool("ManualLaneChangeIndicator")
-      self.manual_turn_indicator_enabled = lamp_mode and self.params.get_bool("ManualTurnIndicator")
-      self.model_desire_indicator_enabled = lamp_mode and self.params.get_bool("ModelDesireIndicator")
-      self.model_path_indicator_enabled = lamp_mode and self.params.get_bool("ModelPathIndicator")
       # Low-speed TBT source waits for this ownership acknowledgement BEFORE
       # sending a lamp-only command. Also restores masks after process restart.
       journal = read_json(RUNTIME/'boundary-indicator.json', {})
@@ -493,9 +501,11 @@ class DesireHelper:
   # ─────────────────────────────────────────────
   def update(self, carstate, modeldata, lateral_active, lane_change_prob, carrotMan, radarState, *,
              indicator_valid=False, indicator_curvature=None, assistant_valid=False, turn_hold_allowed=False, turn_pose=None,
-             indicator_yaw_rate=None, atc_valid=False):
+             indicator_yaw_rate=None, atc_valid=False, indicator_settings=None, post_timing=None):
     self.frame += 1
-    self._update_params_periodic()
+    self._update_params_periodic(indicator_settings)
+    if post_timing is not None:
+      post_timing.mark("indicator_inputs")
     if self.boundary_indicator_supported:
       indicator_now = time.monotonic()
       # Reset parking maneuver evidence while CANCEL is latched. Keep updating
@@ -533,6 +543,7 @@ class DesireHelper:
     prev_lane_change_state = self.lane_change_state
     lever_decided_turn = False
 
+    self.desireLog = ""
     # per-side compute (좌/우 모두)
     self._process_sides(carstate, modeldata, radarState)
     if trailer_maneuver_blocked:
@@ -560,6 +571,13 @@ class DesireHelper:
       driver_enabled = driver_changed = False  # one-touch request timed out: ignore the lamp until it goes dark
     remote = self.bluetooth_commands.read(allowed=(lateral_active and carstate.canValid and
       not below_lane_change_speed and not trailer_maneuver_blocked))
+    wheel_event = getattr(carstate, "teslaWheelLaneEvent", 0)
+    if wheel_event and self.tesla_wheel_supported and abs(wheel_event) > getattr(self, "last_wheel_event", 0):
+      self.last_wheel_event = abs(wheel_event)
+      age = time.clock_gettime_ns(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC)) - abs(wheel_event)
+      if (not remote and lateral_active and carstate.canValid and not below_lane_change_speed and not trailer_maneuver_blocked
+          and not driver_enabled and not stalk_press and not lever and 0 <= age < 150_000_000):
+        remote = "laneRight" if wheel_event > 0 else "laneLeft"
     # Separate authenticated voice intent; never synthesize physical remote events,
     # steering torque or turn-signal acknowledgement. All normal FSM gates remain.
     assistant_direction = None
@@ -616,6 +634,12 @@ class DesireHelper:
     confirmed_driver = bool(lever or physical_stalk_press or
                             (getattr(carstate, "turnSignalDriverValid", False) and
                              getattr(carstate, "turnSignalDriverDirection", 0) == driver_st))
+    # A tap can finish before the lamp does. Preserve physical driver
+    # ownership for the entire wait, even with matching turn guidance.
+    if prev_lane_change_state != LaneChangeState.preLaneChange:
+      self.waiting_driver_request = False
+    if driver_enabled and (confirmed_driver or self.bluetooth_lane_signal):
+      self.waiting_driver_request = True
     if driver_st != self.atc_unverified_lamp:
       self.atc_unverified_lamp = BLINKER_NONE
     if confirmed_driver:
@@ -770,6 +794,29 @@ class DesireHelper:
       if trailer_maneuver_blocked and new_type in ("lane_change", "turn"):
         new_type = "none"
 
+      # At an explicit turn, an opening can pass the 2.5 m lane gate
+      # before it passes the turn classifier's 4 m gate. Keep waiting for
+      # that classifier instead of latching a new automatic lane change.
+      # Never interrupt a crossing, promote a fork, or reinterpret a lever.
+      turn_distance = getattr(carrotMan, "xDistToTurn", 999.)
+      neutral_lamp = (self.kick_supported and indicator_valid and getattr(carstate, "turnSignalDriverValid", False)
+                      and not carstate.turnSignalDriverDirection and not confirmed_driver)
+      pending_turn = (
+        atc_enabled and not self.waiting_driver_request and (not driver_enabled or neutral_lamp) and
+        not remote and not assistant_direction and
+        not self.carrot_lane_change_count and not self._auto_app_direction and
+        side is not None and self.lane_change_state == LaneChangeState.preLaneChange and
+        self.atc_type == ("turn left" if target_left else "turn right") and 0. <= turn_distance <= 40.
+      )
+      if pending_turn and new_type == "turn":
+        clear = (atc_valid and carstate.canValid and not earlier_exit and not target_bsd and
+                 not getattr(carstate, "leftBlindspotOem" if target_left else "rightBlindspotOem", False) and
+                 not side.side_object_detected and not side.bsd_hold_counter and
+                 not (carstate.steeringPressed and ((carstate.steeringTorque < 0) if target_left else (carstate.steeringTorque > 0))) and
+                 target_front_clear(radarState, left=target_left))
+        if not clear:
+          new_type = "lane_change"
+
       # switching rules
       if self.maneuver_type == "lane_change" and new_type == "turn" and self.lane_change_state not in (
         LaneChangeState.preLaneChange, LaneChangeState.laneChangeStarting
@@ -889,6 +936,8 @@ class DesireHelper:
                     # 여기서는 시작 직전 안전성 체크
                     if side.lane_change_available or atc_line_release:
                       can_start = True
+              if pending_turn and not torque_applied:
+                can_start = False
               if can_start and atc_lane_change_only and not torque_applied:
                 oem_bsd = getattr(carstate, "leftBlindspotOem" if target_left else "rightBlindspotOem", False)
                 can_start = not earlier_exit and not oem_bsd
