@@ -19,6 +19,7 @@ from opendbc.car.lateral import apply_center_deadzone
 
 STOCK10_LATERAL_PARAM = "Stock10Lateral"
 STOCK10_LATERAL_EFFECTIVE_PARAM = "Stock10LateralEffective"
+STOCK10_LATERAL_SUPPORTED_PARAM = "Stock10LateralSupported"
 STOCK10_LATERAL_VALID_MODES = (1, 2, 3)
 
 KP = 0.8
@@ -125,9 +126,9 @@ def _parse_strict_int_mode(raw, allowed) -> int | None:
   return None
 
 
-def get_stock10_lateral_mode(params, CP, CI) -> int:
-  """시동 시 1회 Stock10Lateral 모드(0: 꺼짐, 1: 제어기만, 2: 0.03s 보간, 3: 1.0 방식)를 조회한다."""
-  if not is_stock10_lateral_supported(CP, CI) or params is None or not hasattr(params, "get"):
+def read_stock10_lateral_setting(params) -> int:
+  """Stock10Lateral 사용자 설정만 엄격하게 정수(0/1/2/3)로 조회한다(get_int 미호출)."""
+  if params is None or not hasattr(params, "get"):
     return 0
   try:
     raw = params.get(STOCK10_LATERAL_PARAM)
@@ -137,8 +138,25 @@ def get_stock10_lateral_mode(params, CP, CI) -> int:
   return mode if mode is not None else 0
 
 
+def is_stock10_lateral_drive_supported(params, CP, CI) -> bool:
+  """정적 차종 조건과 주행 시작 시 고정된 NNFF 지원 여부(Stock10LateralSupported)를 함께 확인한다."""
+  if not is_stock10_lateral_car_supported(CP, CI) or params is None or not hasattr(params, "get"):
+    return False
+  try:
+    return params.get(STOCK10_LATERAL_SUPPORTED_PARAM) is True
+  except Exception:
+    return False
+
+
+def get_stock10_lateral_mode(params, CP, CI) -> int:
+  """시동 시 1회 Stock10Lateral 모드(0: 꺼짐, 1: 제어기만, 2: 0.03s 보간, 3: 1.0 방식)를 조회한다."""
+  if not is_stock10_lateral_supported(CP, CI):
+    return 0
+  return read_stock10_lateral_setting(params)
+
+
 def get_effective_stock10_lateral_mode(params, CP=None, CI=None) -> int:
-  """card가 CarParams 저장 직전에 래치한 주행별 유효 모드만 엄격하게 조회한다(폴백 금지).
+  """주행 중 유효 모드(Stock10LateralEffective)만 엄격하게 조회한다(폴백 금지).
 
   주행 중 NNFF/NNFFLite 설정이 바뀌고 controlsd만 재시작하더라도 modeld·torqued와 모드가
   갈라지지 않도록, 정적 차종 조건(is_stock10_lateral_car_supported)만 재검사한다.
@@ -156,18 +174,29 @@ def get_effective_stock10_lateral_mode(params, CP=None, CI=None) -> int:
 
 
 def latch_stock10_lateral_mode(params, CP, CI) -> int:
-  """주행별 유효 모드를 1회 래치해 modeld·controlsd·torqued가 같은 모드를 보게 한다."""
-  if not is_stock10_lateral_car_supported(CP, CI):
-    mode = 0
+  """주행 시작 시 차종·NNFF 지원 여부를 고정하고 유효 모드를 modeld·controlsd·torqued에 공유한다."""
+  car_ok = is_stock10_lateral_car_supported(CP, CI)
+  if not car_ok:
+    supported = False
   else:
-    existing = None
+    existing_sup = None
     if params is not None and hasattr(params, "get"):
       try:
-        existing = _parse_strict_int_mode(params.get(STOCK10_LATERAL_EFFECTIVE_PARAM), (0, *STOCK10_LATERAL_VALID_MODES))
+        raw_sup = params.get(STOCK10_LATERAL_SUPPORTED_PARAM)
+        if isinstance(raw_sup, bool):
+          existing_sup = raw_sup
       except Exception:
-        existing = None
-    # 이미 래치된 값이 있으면 주행 중 NNFF/Stock10Lateral 변경 후 card 재시작 시에도 보존
-    mode = existing if existing is not None else get_stock10_lateral_mode(params, CP, CI)
+        existing_sup = None
+    # card 재시작 시 주행 중 NNFF 변경으로 지원 여부가 뒤바뀌지 않도록 기존 bool 값을 보존
+    supported = bool(car_ok and existing_sup) if existing_sup is not None else is_stock10_lateral_supported(CP, CI)
+
+  if params is not None and hasattr(params, "put_bool"):
+    try:
+      params.put_bool(STOCK10_LATERAL_SUPPORTED_PARAM, supported)
+    except Exception:
+      supported = False
+
+  mode = read_stock10_lateral_setting(params) if supported else 0
   if params is not None and hasattr(params, "put_int"):
     try:
       params.put_int(STOCK10_LATERAL_EFFECTIVE_PARAM, mode)
@@ -222,6 +251,7 @@ class LatControlTorqueV1(LatControl):
     self.prev_active = False
     self.frame = 0
     self.lateralTorqueCustom = 0
+    self._last_live_torque_params: tuple[float, float, float] | None = None
     try:
       self.params = Params()
     except Exception:
@@ -269,16 +299,41 @@ class LatControlTorqueV1(LatControl):
       self.update_limits()
     self.lateralTorqueCustom = custom
 
+  def set_ignore_custom_params(self, ignore: bool):
+    """모드 3 ↔ 모드 1/2 실시간 전환 시 토크 파라미터를 즉시 적용한다."""
+    self.ignore_custom_params = bool(ignore)
+    if self.ignore_custom_params:
+      self.lateralTorqueCustom = 0
+      if self._last_live_torque_params is not None:
+        factor, offset, friction = self._last_live_torque_params
+        self.torque_params.latAccelFactor = factor
+        self.torque_params.latAccelOffset = offset
+        self.torque_params.friction = friction
+      else:
+        self.torque_params.latAccelFactor = self.latAccelFactor_default
+        self.torque_params.latAccelOffset = self.latAccelOffset_default
+        self.torque_params.friction = self.friction_default
+      self.update_limits()
+    else:
+      self._refresh_custom_params(force=True)
+      if self.lateralTorqueCustom <= 0 and self._last_live_torque_params is not None:
+        factor, offset, friction = self._last_live_torque_params
+        self.torque_params.latAccelFactor = factor
+        self.torque_params.latAccelOffset = offset
+        self.torque_params.friction = friction
+        self.update_limits()
+
   def update_live_torque_params(self, latAccelFactor, latAccelOffset, friction):
-    if self.lateralTorqueCustom > 0 and not self.ignore_custom_params:
-      return
     if not (math.isfinite(latAccelFactor) and math.isfinite(latAccelOffset) and math.isfinite(friction)):
       return
     if latAccelFactor <= MIN_LAT_ACCEL_FACTOR:
       return
-    self.torque_params.latAccelFactor = float(latAccelFactor)
-    self.torque_params.latAccelOffset = float(latAccelOffset)
-    self.torque_params.friction = float(max(0.0, friction))
+    self._last_live_torque_params = (float(latAccelFactor), float(latAccelOffset), float(max(0.0, friction)))
+    if self.lateralTorqueCustom > 0 and not self.ignore_custom_params:
+      return
+    self.torque_params.latAccelFactor = self._last_live_torque_params[0]
+    self.torque_params.latAccelOffset = self._last_live_torque_params[1]
+    self.torque_params.friction = self._last_live_torque_params[2]
     self.update_limits()
 
   def reset(self):

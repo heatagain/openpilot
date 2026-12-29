@@ -26,7 +26,9 @@ from openpilot.selfdrive.controls.lib.latcontrol_angle import LatControlAngle, S
 from openpilot.selfdrive.controls.lib.latcontrol_torque import LatControlTorque
 from openpilot.selfdrive.controls.lib.latcontrol_torque_v1 import (
   LatControlTorqueV1,
-  get_effective_stock10_lateral_mode,
+  STOCK10_LATERAL_EFFECTIVE_PARAM,
+  is_stock10_lateral_drive_supported,
+  read_stock10_lateral_setting,
   resolve_stock10_lat_delay,
 )
 from openpilot.selfdrive.carrot.lead_entry import CRAWL_LIMIT, LeadEntryPreview, fresh as entry_fresh, preview_vehicle
@@ -108,19 +110,53 @@ class Controls:
     self.LoC = LongControl(self.CP)
     self.lead_entry = LeadEntryPreview(controller=True) if preview_vehicle(self.CP) else None
     self.VM = VehicleModel(self.CP)
+    self.stock10_lat_supported = False
     self.stock10_lat_mode = 0
     self.stock10_lat = False
+    self.LaC_stock: LatControlTorque | None = None
+    self.LaC_stock10: LatControlTorqueV1 | None = None
     self.LaC: LatControl
     if self.CP.steerControlType == car.CarParams.SteerControlType.angle:
       self.LaC = LatControlAngle(self.CP, self.CI)
     elif self.CP.lateralTuning.which() == 'pid':
       self.LaC = LatControlPID(self.CP, self.CI)
     elif self.CP.lateralTuning.which() == 'torque':
-      self.stock10_lat_mode = get_effective_stock10_lateral_mode(self.params, self.CP, self.CI)
-      self.stock10_lat = self.stock10_lat_mode > 0
-      self.LaC = (LatControlTorqueV1(self.CP, self.CI, ignore_custom_params=(self.stock10_lat_mode == 3))
-                  if self.stock10_lat else LatControlTorque(self.CP, self.CI))
+      self.LaC_stock = LatControlTorque(self.CP, self.CI)
+      self.stock10_lat_supported = is_stock10_lateral_drive_supported(self.params, self.CP, self.CI)
+      self.LaC_stock10 = LatControlTorqueV1(self.CP, self.CI) if self.stock10_lat_supported else None
+      self.LaC = self.LaC_stock
+      self._sync_stock10_lateral_mode(force=True)
     self.carrot_controls = CarrotControls(self.CP)
+
+  def _sync_stock10_lateral_mode(self, force: bool = False) -> None:
+    if not getattr(self, "stock10_lat_supported", False) or self.LaC_stock10 is None or self.LaC_stock is None:
+      return
+    new_mode = read_stock10_lateral_setting(self.params)
+    if not force and new_mode == self.stock10_lat_mode:
+      return
+    prev_mode = self.stock10_lat_mode
+    self.stock10_lat_mode = new_mode
+    self.stock10_lat = (new_mode > 0)
+    if new_mode == 0:
+      self.LaC = self.LaC_stock
+      if prev_mode != 0:
+        self.LaC_stock.reset()
+        self.steer_limited_by_safety = False
+    else:
+      self.LaC = self.LaC_stock10
+      self.LaC_stock10.set_ignore_custom_params(new_mode == 3)
+      if prev_mode == 0:
+        self.LaC_stock10.reset()
+      elif (prev_mode == 3) != (new_mode == 3):
+        self.LaC_stock10.pid.reset()
+        self.LaC_stock10.jerk_filter.x = 0.0
+    try:
+      if hasattr(self.params, "put_int_nonblocking"):
+        self.params.put_int_nonblocking(STOCK10_LATERAL_EFFECTIVE_PARAM, new_mode)
+      elif hasattr(self.params, "put_int"):
+        self.params.put_int(STOCK10_LATERAL_EFFECTIVE_PARAM, new_mode)
+    except Exception:
+      pass
 
   def update(self):
     self.sm.update(15)
@@ -134,6 +170,8 @@ class Controls:
     CS = self.sm['carState']
     lateral_ready = self.lateral_startup.update(self.sm, CS, 'carState')
 
+    if getattr(self, "stock10_lat_supported", False) and (self.sm.frame % 25 == 0):
+      self._sync_stock10_lateral_mode()
     stock10_lat_mode = int(getattr(self, "stock10_lat_mode", 1 if getattr(self, "stock10_lat", False) else 0))
     stock10_lat = stock10_lat_mode > 0
     stock10_lat_full = (stock10_lat_mode == 3)
@@ -158,8 +196,16 @@ class Controls:
     if self.CP.lateralTuning.which() == 'torque':
       torque_params = self.sm['liveTorqueParameters']
       if self.sm.all_checks(['liveTorqueParameters']) and torque_params.useParams:
-        self.LaC.update_live_torque_params(torque_params.latAccelFactorFiltered, torque_params.latAccelOffsetFiltered,
-                                           torque_params.frictionCoefficientFiltered)
+        lac_stock = getattr(self, "LaC_stock", None)
+        lac_stock10 = getattr(self, "LaC_stock10", None)
+        if lac_stock is not None and lac_stock10 is not None:
+          lac_stock.update_live_torque_params(torque_params.latAccelFactorFiltered, torque_params.latAccelOffsetFiltered,
+                                              torque_params.frictionCoefficientFiltered)
+          lac_stock10.update_live_torque_params(torque_params.latAccelFactorFiltered, torque_params.latAccelOffsetFiltered,
+                                                torque_params.frictionCoefficientFiltered)
+        else:
+          self.LaC.update_live_torque_params(torque_params.latAccelFactorFiltered, torque_params.latAccelOffsetFiltered,
+                                             torque_params.frictionCoefficientFiltered)
 
     long_plan = self.sm['longitudinalPlan']
     model_v2 = self.sm['modelV2']

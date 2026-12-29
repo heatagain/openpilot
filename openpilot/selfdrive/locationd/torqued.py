@@ -96,11 +96,13 @@ class TorqueEstimator(ParameterEstimator):
 
     # try to restore cached params
     params = Params()
+    self._params = params
     params_cache = params.get("CarParamsPrevRoute")
     torque_cache = params.get("LiveTorqueParameters")
     # Stock10LateralEffective가 유효 모드(1, 2, 3)일 때만 CustomSteerMax 스케일 변경 시 이전 토크 캐시를 무효화한다.
     # 첫 부팅(미기록/-1)에는 기존 정상 캐시를 지우지 않고 현재 값만 기록한다.
     # ON 이력이 있는 상태에서 OFF 중 CustomSteerMax가 바뀌면 -2 마커만 남겨 다음 ON 시 캐시를 정리한다.
+    stock10_active = False
     try:
       raw_stock10_mode = params.get("Stock10LateralEffective")
       stock10_active = isinstance(raw_stock10_mode, int) and not isinstance(raw_stock10_mode, bool) and raw_stock10_mode in (1, 2, 3)
@@ -121,6 +123,7 @@ class TorqueEstimator(ParameterEstimator):
           params.put_int("LiveTorqueSteerMax", -2)
     except Exception:
       pass
+    self._stock10_cache_checked_on = bool(stock10_active)
     if params_cache is not None and torque_cache is not None:
       try:
         with log.Event.from_bytes(torque_cache) as log_evt:
@@ -153,6 +156,34 @@ class TorqueEstimator(ParameterEstimator):
       a = CP.lateralTuning.torque.friction
       b = CP.lateralTuning.torque.latAccelFactor
     return (CP.carFingerprint, CP.lateralTuning.which(), a, b, version)
+
+  def check_live_stock10_cache(self):
+    """OFF로 시작한 주행 중 Stock10LateralEffective가 1/2/3으로 바뀌면 1회만 캐시 정합성을 점검한다."""
+    if self._stock10_cache_checked_on:
+      return
+    try:
+      raw_stock10_mode = self._params.get("Stock10LateralEffective")
+      if not (isinstance(raw_stock10_mode, int) and not isinstance(raw_stock10_mode, bool) and raw_stock10_mode in (1, 2, 3)):
+        return
+      cur_steer_max = int(self._params.get_int("CustomSteerMax"))
+      raw_saved = self._params.get("LiveTorqueSteerMax")
+      saved_steer_max = None if raw_saved is None else int(raw_saved)
+      if saved_steer_max is None or saved_steer_max == -1:
+        self._params.put_int_nonblocking("LiveTorqueSteerMax", cur_steer_max)
+      elif saved_steer_max != cur_steer_max:
+        self._params.remove("LiveTorqueParameters")
+        self._params.put_int_nonblocking("LiveTorqueSteerMax", cur_steer_max)
+        self.reset()
+        self.filtered_params = {
+          'latAccelFactor': FirstOrderFilter(self.offline_latAccelFactor, self.decay, DT_MDL),
+          'latAccelOffset': FirstOrderFilter(0.0, self.decay, DT_MDL),
+          'frictionCoefficient': FirstOrderFilter(self.offline_friction, self.decay, DT_MDL),
+          'points': FirstOrderFilter([], self.decay, DT_MDL),
+        }
+        cloudlog.info(f"cleared torque cache on live Stock10Lateral switch: {saved_steer_max} -> {cur_steer_max}")
+      self._stock10_cache_checked_on = True
+    except Exception:
+      pass
 
   def reset(self):
     self.resets += 1.0
@@ -285,6 +316,8 @@ def main(demo=False):
           estimator.handle_log(t, which, sm[which])
 
     # 4Hz driven by livePose
+    if sm.frame % 20 == 0:
+      estimator.check_live_stock10_cache()
     if sm.frame % 5 == 0:
       pm.send('liveTorqueParameters', estimator.get_msg(valid=sm.all_checks(), with_points=DEBUG))
 

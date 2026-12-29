@@ -26,7 +26,13 @@ class FakeParams:
   def get(self, key):
     return self.store.get(key)
 
+  def put_bool(self, key, val):
+    self.store[key] = bool(val)
+
   def put_int(self, key, val):
+    self.store[key] = int(val)
+
+  def put_int_nonblocking(self, key, val):
     self.store[key] = int(val)
 
   def remove(self, key):
@@ -130,13 +136,16 @@ from openpilot.selfdrive.controls.lib.latcontrol_torque_v1 import (  # noqa: E40
   KP_INTERP,
   LatControlTorqueV1,
   STOCK10_LATERAL_EFFECTIVE_PARAM,
+  STOCK10_LATERAL_SUPPORTED_PARAM,
   Stock10LatPID,
   VERSION,
   get_effective_stock10_lateral_mode,
   get_stock10_lateral_mode,
+  is_stock10_lateral_drive_supported,
   is_stock10_lateral_enabled,
   is_stock10_lateral_supported,
   latch_stock10_lateral_mode,
+  read_stock10_lateral_setting,
   resolve_stock10_lat_delay,
 )
 from openpilot.selfdrive.controls.lib.lateral_readiness import lateral_vehicle_parameters  # noqa: E402
@@ -379,7 +388,7 @@ def test_controlsd_state_control_recovers_after_nan_roll(monkeypatch):
   names = {'lateral_control_allowed', 'state_control'}
   nodes = [n for n in tree.body + cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
   ns = {
-    'math': math, 'np': np, 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
+    'math': math, 'np': np, 'time': __import__('time'), 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
     'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED,
     'LaneChangeState': log.LaneChangeState, 'LaneChangeDirection': log.LaneChangeDirection,
     'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
@@ -390,6 +399,12 @@ def test_controlsd_state_control_recovers_after_nan_roll(monkeypatch):
     'set_lane_change_blinkers': set_lane_change_blinkers,
     'inhibit_faulted_controls': inhibit_faulted_controls,
     'resolve_stock10_lat_delay': resolve_stock10_lat_delay,
+    'STOCK10_LATERAL_EFFECTIVE_PARAM': STOCK10_LATERAL_EFFECTIVE_PARAM,
+    'read_stock10_lateral_setting': read_stock10_lateral_setting,
+    'CRAWL_LIMIT': 1.0,
+    'entry_fresh': lambda *_a: False,
+    'carrot_cruise_candidate': lambda *_a: None,
+    'decel_only': lambda *_a: False,
     'cloudlog': NS(error=lambda msg: None),
   }
   exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), ns)
@@ -429,10 +444,12 @@ def test_controlsd_state_control_recovers_after_nan_roll(monkeypatch):
     CP=cp, CI=make_linear_ci(), sm=sm,
     params=FakeParams({'SteerActuatorDelay': 30, 'SteerRatioRate': 100, 'CustomSR': 0}),
     VM=vm, LaC=ctrl_lat,
-    LoC=NS(reset=lambda: None, update=lambda *a: (0.0, 0.0, 0.0), long_control_state=0),
+    LoC=NS(reset=lambda: None, update=lambda *a, **kw: (0.0, 0.0, 0.0), long_control_state=0, parallax_trim=0.0, recent_gas_time=0.0),
     carrot_controls=NS(lat_suspend_control=lambda _cs, lat_active: lat_active),
     lateral_startup=NS(update=lambda *_a: True),
     lateral_started=True,
+    px_steering=NS(select=lambda *_a: False, target=lambda *_a: 0.0, active=False),
+    lead_entry=None,
     is_vw_meb=False,
     steer_limited_by_safety=False,
     curvature=0.0,
@@ -481,50 +498,61 @@ def test_effective_mode_latch_and_card_call_order():
   for mode in (1, 2, 3):
     assert get_effective_stock10_lateral_mode(NS(get=lambda _k, m=mode: m, get_int=_forbid_get_int)) == mode
 
-  # 첫 시동 래치 -> 주행 중 설정 변경 후 card 재시작 시 기존 래치 보존
+  # 첫 시동 래치 -> Stock10LateralSupported=True 고정 + 주행 중 설정 변경 시 실시간 Effective 갱신
   fp = FakeParams({'Stock10Lateral': 3})
   assert latch_stock10_lateral_mode(fp, cp, ci_ok) == 3
+  assert fp.store[STOCK10_LATERAL_SUPPORTED_PARAM] is True
   assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 3
-  fp.store['Stock10Lateral'] = 0
-  assert latch_stock10_lateral_mode(fp, cp, ci_ok) == 3
-  assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 3
+  assert is_stock10_lateral_drive_supported(fp, cp, ci_ok) is True
+  fp.store['Stock10Lateral'] = 1
+  assert latch_stock10_lateral_mode(fp, cp, ci_ok) == 1
+  assert fp.store[STOCK10_LATERAL_SUPPORTED_PARAM] is True
+  assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 1
 
   # 손상된 래치값은 재래치
   fp_bad = FakeParams({'Stock10Lateral': 2, STOCK10_LATERAL_EFFECTIVE_PARAM: 'bad'})
   assert latch_stock10_lateral_mode(fp_bad, cp, ci_ok) == 2
+  assert fp_bad.store[STOCK10_LATERAL_SUPPORTED_PARAM] is True
   assert fp_bad.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 2
 
-  # 주행 중 NNFF/NNFFLite 변경 + controlsd/card 재시작 시 기존 래치값 보존 (modeld·torqued와 불일치 0)
+  # 주행 중 NNFF/NNFFLite 변경 + controlsd/card 재시작 시 지원 여부 및 래치값 일관 유지
   ci_nnff_lite = make_linear_ci(use_nnff_lite=True)
   fp_live_nnff = FakeParams({'Stock10Lateral': 3})
   assert latch_stock10_lateral_mode(fp_live_nnff, cp, ci_ok) == 3
+  assert is_stock10_lateral_drive_supported(fp_live_nnff, cp, ci_nnff_lite) is True
   assert get_effective_stock10_lateral_mode(fp_live_nnff, cp, ci_nnff_lite) == 3
   assert get_effective_stock10_lateral_mode(fp_live_nnff, cp, ci_nnff) == 3
   assert latch_stock10_lateral_mode(fp_live_nnff, cp, ci_nnff) == 3
+  assert fp_live_nnff.store[STOCK10_LATERAL_SUPPORTED_PARAM] is True
   assert fp_live_nnff.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 3
 
-  # 신규 주행 시작 시 NNFF/NNFFLite ON이면 0 래치, 이후 NNFF 꺼져도 재시작 시 0 유지
+  # 신규 주행 시작 시 NNFF/NNFFLite ON이면 Supported=False + 0 래치, 이후 NNFF 꺼져도 재시작 시 0 유지
   for ci_start_nnff in (ci_nnff, ci_nnff_lite):
     fp_start = FakeParams({'Stock10Lateral': 3})
     assert latch_stock10_lateral_mode(fp_start, cp, ci_start_nnff) == 0
+    assert fp_start.store[STOCK10_LATERAL_SUPPORTED_PARAM] is False
     assert fp_start.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
+    assert is_stock10_lateral_drive_supported(fp_start, cp, ci_ok) is False
     assert get_effective_stock10_lateral_mode(fp_start, cp, ci_ok) == 0
     assert latch_stock10_lateral_mode(fp_start, cp, ci_ok) == 0
 
-  # 정적 미지원 차종(각도 제어/비선형)은 기존 래치값이 3이어도 항상 0 강제
+  # 정적 미지원 차종(각도 제어/비선형)은 기존 Supported=True / Effective=3이어도 항상 False / 0 강제
   cp_angle = cp.as_builder()
   cp_angle.steerControlType = car.CarParams.SteerControlType.angle
-  fp_static = FakeParams({'Stock10Lateral': 3, STOCK10_LATERAL_EFFECTIVE_PARAM: 3})
+  fp_static = FakeParams({'Stock10Lateral': 3, STOCK10_LATERAL_SUPPORTED_PARAM: True, STOCK10_LATERAL_EFFECTIVE_PARAM: 3})
   assert latch_stock10_lateral_mode(fp_static, cp_angle.as_reader(), ci_ok) == 0
+  assert fp_static.store[STOCK10_LATERAL_SUPPORTED_PARAM] is False
   assert fp_static.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
+  assert is_stock10_lateral_drive_supported(fp_static, cp_angle.as_reader(), ci_ok) is False
   assert get_effective_stock10_lateral_mode(fp_static, cp_angle.as_reader(), ci_ok) == 0
 
   def fake_siglin(*_a, **_kw):
     return 0.0
 
   ci_nl = NS(use_nnff=False, use_nnff_lite=False, torque_from_lateral_accel=lambda: fake_siglin)
-  fp_nl = FakeParams({'Stock10Lateral': 3, STOCK10_LATERAL_EFFECTIVE_PARAM: 3})
+  fp_nl = FakeParams({'Stock10Lateral': 3, STOCK10_LATERAL_SUPPORTED_PARAM: True, STOCK10_LATERAL_EFFECTIVE_PARAM: 3})
   assert latch_stock10_lateral_mode(fp_nl, cp, ci_nl) == 0
+  assert fp_nl.store[STOCK10_LATERAL_SUPPORTED_PARAM] is False
   assert fp_nl.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
   assert get_effective_stock10_lateral_mode(fp_nl, cp, ci_nl) == 0
 
@@ -626,7 +654,7 @@ def test_controlsd_mode3_full_pipeline_and_mode01_nonregression(monkeypatch):
   names = {'lateral_control_allowed', 'state_control'}
   nodes = [n for n in tree.body + cls.body if isinstance(n, ast.FunctionDef) and n.name in names]
   ns = {
-    'math': math, 'np': np, 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
+    'math': math, 'np': np, 'time': __import__('time'), 'Number': Number, 'car': car, 'DT_CTRL': DT_CTRL, 'CV': CV,
     'MIN_LATERAL_CONTROL_SPEED': MIN_LATERAL_CONTROL_SPEED,
     'LaneChangeState': log.LaneChangeState, 'LaneChangeDirection': log.LaneChangeDirection,
     'ACTUATOR_FIELDS': tuple(car.CarControl.Actuators.schema.fields),
@@ -637,6 +665,12 @@ def test_controlsd_mode3_full_pipeline_and_mode01_nonregression(monkeypatch):
     'set_lane_change_blinkers': set_lane_change_blinkers,
     'inhibit_faulted_controls': inhibit_faulted_controls,
     'resolve_stock10_lat_delay': resolve_stock10_lat_delay,
+    'STOCK10_LATERAL_EFFECTIVE_PARAM': STOCK10_LATERAL_EFFECTIVE_PARAM,
+    'read_stock10_lateral_setting': read_stock10_lateral_setting,
+    'CRAWL_LIMIT': 1.0,
+    'entry_fresh': lambda *_a: False,
+    'carrot_cruise_candidate': lambda *_a: None,
+    'decel_only': lambda *_a: False,
     'cloudlog': NS(error=lambda msg: None),
   }
   exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), ns)
@@ -685,10 +719,12 @@ def test_controlsd_mode3_full_pipeline_and_mode01_nonregression(monkeypatch):
       CP=cp, CI=make_linear_ci(), sm=SM(),
       params=FakeParams({'SteerActuatorDelay': 30, 'SteerRatioRate': 89, 'CustomSR': 140, 'UseLaneLineCurveSpeed': 10, 'LatSmoothSec': 18}),
       VM=vm, LaC=fake_lac,
-      LoC=NS(reset=lambda: None, update=lambda *a: (0.0, 0.0, 0.0), long_control_state=0),
+      LoC=NS(reset=lambda: None, update=lambda *a, **kw: (0.0, 0.0, 0.0), long_control_state=0, parallax_trim=0.0, recent_gas_time=0.0),
       carrot_controls=NS(lat_suspend_control=lambda _cs, lat_active: lat_active),
       lateral_startup=NS(update=lambda *_a: True),
       lateral_started=True,
+      px_steering=NS(select=lambda *_a: False, target=lambda *_a: 0.0, active=False),
+      lead_entry=None,
       is_vw_meb=False,
       steer_limited_by_safety=False,
       curvature=0.0,
@@ -745,8 +781,12 @@ def test_modeld_mode3_helpers_and_branches():
   assert ns['resolve_modeld_stock10_full_delay'](cp, ld_bad, True) == pytest.approx(0.30)
   assert ns['resolve_modeld_stock10_full_delay'](cp, ld_ok, False) == pytest.approx(0.30)
 
-  # modeld.py에 모드 3 시동 1회 래치 읽기, 0.0 스무딩, currentCurvature NaN 방어 리셋, 기존 분기 보존 확인
+  # modeld.py에 모드 3 시동 1회 래치 읽기, 5프레임 라이브 폴링, 즉시 설정 재조회, NaN 복구 확인
   assert 'stock10_lat_mode = 0 if demo else get_effective_stock10_lateral_mode(params)' in source
+  assert 'if not demo and frame % 5 == 0:' in source
+  assert 'new_stock10_mode = get_effective_stock10_lateral_mode(params)' in source
+  assert 'if was_full and not stock10_lat_full:' in source
+  assert 'elif not was_full and stock10_lat_full:' in source
   assert 'stock10_lat_full = (stock10_lat_mode == 3)' in source
   assert 'lat_smooth_seconds_dynamic, y_std_1s, lat_smooth_extra = 0.0, 0.0, 0.0' in source
   assert 'if not sm["carControl"].latActive or not math.isfinite(prev_action.desiredCurvature):' in source
@@ -780,6 +820,111 @@ def test_modeld_mode3_helpers_and_branches():
   prev_ok = NS(desiredCurvature=0.001, desiredAcceleration=0.0, desiredVelocity=10.0)
   smoothed = action_ns['get_action_from_model'](output, prev_ok, 0.3, 0.4, 10.0, 0.1, 0.05)
   assert smoothed.desiredCurvature == pytest.approx(smooth_value(0.005, 0.001, 0.1))
+
+
+def test_controlsd_live_mode_switching_0_1_2_3(monkeypatch):
+  path = Path(__file__).parents[1] / 'controlsd.py'
+  tree = ast.parse(path.read_text(encoding='utf-8'))
+  cls = next(n for n in tree.body if isinstance(n, ast.ClassDef) and n.name == 'Controls')
+  sync_fn = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == '_sync_stock10_lateral_mode')
+  ns = {
+    'STOCK10_LATERAL_EFFECTIVE_PARAM': STOCK10_LATERAL_EFFECTIVE_PARAM,
+    'read_stock10_lateral_setting': read_stock10_lateral_setting,
+  }
+  exec(compile(ast.Module(body=[sync_fn], type_ignores=[]), str(path), 'exec'), ns)
+
+  ctrl10, _, fp = make_controller(
+    monkeypatch,
+    params_dict={
+      'Stock10Lateral': 0,
+      'LateralTorqueCustom': 1,
+      'LateralTorqueAccelFactor': 2250,
+      'LateralTorqueFriction': 20,
+    },
+    lat_accel_factor=2.220,
+    friction=0.1404,
+  )
+  stock_resets = []
+  stock_live = []
+  fake_stock = NS(
+    reset=lambda: stock_resets.append(1),
+    update_live_torque_params=lambda *a: stock_live.append(a),
+  )
+  control = NS(
+    params=fp,
+    stock10_lat_supported=True,
+    stock10_lat_mode=0,
+    stock10_lat=False,
+    LaC_stock=fake_stock,
+    LaC_stock10=ctrl10,
+    LaC=fake_stock,
+    steer_limited_by_safety=True,
+  )
+  sync = lambda force=False: ns['_sync_stock10_lateral_mode'](control, force=force)
+
+  # 모드 0에서 수신한 liveTorqueParameters를 양쪽 모두 캐시
+  ctrl10.update_live_torque_params(2.072, -0.118, 0.106)
+  fake_stock.update_live_torque_params(2.072, -0.118, 0.106)
+  assert ctrl10.torque_params.latAccelFactor == pytest.approx(2.250)  # custom=1 유지
+
+  # 0 -> 1: LaC_stock10 전환 + reset + Effective=1 + 수동 2250/20 유지
+  ctrl10.pid.i = 0.5
+  fp.store['Stock10Lateral'] = 1
+  sync()
+  assert control.LaC is ctrl10 and control.stock10_lat_mode == 1 and control.stock10_lat is True
+  assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 1
+  assert ctrl10.pid.i == 0.0
+  assert ctrl10.torque_params.latAccelFactor == pytest.approx(2.250)
+  assert ctrl10.torque_params.friction == pytest.approx(0.020)
+
+  # 1 -> 2 -> 1: pid/jerk 리셋 없이 범프리스
+  ctrl10.pid.i = 0.33
+  ctrl10.jerk_filter.x = 0.44
+  fp.store['Stock10Lateral'] = 2
+  sync()
+  assert control.stock10_lat_mode == 2 and fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 2
+  assert ctrl10.pid.i == pytest.approx(0.33) and ctrl10.jerk_filter.x == pytest.approx(0.44)
+  fp.store['Stock10Lateral'] = 1
+  sync()
+  assert control.stock10_lat_mode == 1 and ctrl10.pid.i == pytest.approx(0.33)
+
+  # 1 -> 3: 캐시된 liveTorqueParameters(2.072/-0.118/0.106) 즉시 적용 + pid/jerk 리셋
+  fp.store['Stock10Lateral'] = 3
+  sync()
+  assert control.stock10_lat_mode == 3 and fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 3
+  assert ctrl10.pid.i == 0.0 and ctrl10.jerk_filter.x == 0.0
+  assert ctrl10.torque_params.latAccelFactor == pytest.approx(2.072)
+  assert ctrl10.torque_params.latAccelOffset == pytest.approx(-0.118)
+  assert ctrl10.torque_params.friction == pytest.approx(0.106)
+
+  # 3 -> 2: 수동 2250/20 즉시 복구 + pid/jerk 리셋
+  ctrl10.pid.i = 0.25
+  ctrl10.jerk_filter.x = 0.55
+  fp.store['Stock10Lateral'] = 2
+  sync()
+  assert control.stock10_lat_mode == 2 and fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 2
+  assert ctrl10.pid.i == 0.0 and ctrl10.jerk_filter.x == 0.0
+  assert ctrl10.torque_params.latAccelFactor == pytest.approx(2.250)
+  assert ctrl10.torque_params.friction == pytest.approx(0.020)
+
+  # 2 -> 0: LaC_stock 복귀 + reset + steer_limited_by_safety 클리어
+  control.steer_limited_by_safety = True
+  fp.store['Stock10Lateral'] = 0
+  sync()
+  assert control.LaC is fake_stock and control.stock10_lat_mode == 0 and control.stock10_lat is False
+  assert fp.store[STOCK10_LATERAL_EFFECTIVE_PARAM] == 0
+  assert len(stock_resets) == 1 and control.steer_limited_by_safety is False
+
+  # 잘못된 값(9 / "1junk") -> 0 안전 복귀
+  fp.store['Stock10Lateral'] = 1
+  sync()
+  assert control.stock10_lat_mode == 1
+  for bad in (9, "1junk"):
+    fp.store['Stock10Lateral'] = 2
+    sync()
+    fp.store['Stock10Lateral'] = bad
+    sync()
+    assert control.stock10_lat_mode == 0 and control.LaC is fake_stock
 
 
 def test_controlsd_publish_steer_limited_gated_by_stock10_lat():
@@ -844,6 +989,7 @@ def test_controlsd_publish_steer_limited_gated_by_stock10_lat():
       lanefull_mode_enabled=False,
       steer_limited_by_safety=False,
       LoC=NS(long_control_state=0, pid=NS(p=0.0, i=0.0, f=0.0)),
+      px_steering=NS(active=False),
       physical_blinker_hold=NS(read=lambda _v: 0),
       lat_hud_state=lambda *_a: 0,
     )
@@ -979,3 +1125,33 @@ def test_torqued_cache_guard_off_first_boot_and_change(monkeypatch):
     assert 'LiveTorqueParameters' not in fp_cycle.store
     assert fp_cycle.store['LiveTorqueSteerMax'] == reopen_steer_max
     assert est_reopen.filtered_params['latAccelFactor'].x == pytest.approx(2.220)
+
+  # (e) OFF(-2 마커)로 시작한 뒤 주행 중 Stock10LateralEffective=3 전환 -> 1회성 캐시 삭제 및 오프라인 기본값 복구
+  fp_live = NoGetIntStock10Params({
+    STOCK10_LATERAL_EFFECTIVE_PARAM: 0,
+    'CustomSteerMax': 255,
+    'LiveTorqueSteerMax': -2,
+    'CarParamsPrevRoute': cp.as_builder().to_bytes(),
+    'LiveTorqueParameters': make_cache_evt(),
+  })
+  monkeypatch.setattr(tq_mod, 'Params', lambda: fp_live)
+  est_live = tq_mod.TorqueEstimator(cp)
+  assert est_live._stock10_cache_checked_on is False
+  assert est_live.filtered_params['latAccelFactor'].x == pytest.approx(2.072)
+  est_live.check_live_stock10_cache()
+  assert est_live._stock10_cache_checked_on is False
+  assert 'LiveTorqueParameters' in fp_live.store
+
+  fp_live.store[STOCK10_LATERAL_EFFECTIVE_PARAM] = 3
+  est_live.check_live_stock10_cache()
+  assert est_live._stock10_cache_checked_on is True
+  assert 'LiveTorqueParameters' not in fp_live.store
+  assert fp_live.store['LiveTorqueSteerMax'] == 255
+  assert est_live.filtered_params['latAccelFactor'].x == pytest.approx(2.220)
+  assert est_live.filtered_params['latAccelOffset'].x == pytest.approx(0.0)
+  assert est_live.filtered_params['frictionCoefficient'].x == pytest.approx(0.1404)
+
+  # 재호출 시 1회성 보장 (캐시 재주입 후에도 다시 건드리지 않음)
+  fp_live.store['LiveTorqueParameters'] = make_cache_evt()
+  est_live.check_live_stock10_cache()
+  assert 'LiveTorqueParameters' in fp_live.store
