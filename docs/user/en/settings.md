@@ -62,7 +62,7 @@ Carrot Web provides:
 - **Profiles** to save and restore named groups of values
 - **Compare** to inspect a profile or backup before applying it
 - **Reset** to restore the catalog defaults
-- **File and QR backups** from the tools screen
+- **File and QR backups** are available on the tools screen. Restoring an older backup preserves the route sequence. [Five counters stay on the device](carrot-web.md#settings-backup-and-restore).
 
 A full reset or a backup from another vehicle can change many values at once. Save the current settings as both a profile and a file first.
 
@@ -299,7 +299,7 @@ Stock-navigation curve deceleration and junction acceleration assistance default
 
 [Carrot Cruise Mode](cruise-gap.md#carrot-cruise) 0 keeps standard control. In mode 3, set [LFA Button Mode](buttons-presets.md#button-modes) to 2, then tap and release LFA. Gray **Carrot** on comma four means standby. Engage regular cruise separately. With CarrotPilot controlling speed, the label turns green when Parallax assists, for example on approach to a signal stop or a guided turn.
 
-V4.4.4 highway lane centering requires eligible Parallax steering. Mode 1 and deceleration-only sections exclude it. Review the version and cautions in the [model dialog](carrot-web.md).
+With NOO v8 in mode 3, both models and radar can agree to assist with slowing behind a moving lead during gray standby. There is no separate switch. V4.4.6 highway lane centering requires eligible Parallax steering. Mode 1 and deceleration-only sections exclude it. Review the version and cautions in the [model dialog](carrot-web.md).
 
 `MyDrivingMode` is `1` eco, `2` safe, `3` normal, or `4` high speed. High-speed mode ignores traffic-light control and increases acceleration tendency, so read its behavior before selecting it.
 
